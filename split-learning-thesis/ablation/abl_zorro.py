@@ -49,7 +49,7 @@ class ZorroAblation:
         return "'--dataset'" in text or '"--dataset"' in text
 
     def _launch(self, variant, attacks):
-        script = os.path.join(C.ROOT, 'defence_runner', 'run_zorro.py')
+        script = os.path.join(C.ROOT, 'defence_runner', 'prev_defense_runner', 'run_zorro.py')
         has_dataset = self._check_runner(script)
         cmd = [sys.executable, script, '--model', Config.MODEL_NAME, '--cut', str(Config.CUT_LAYER),
                '--variant', variant] + self.variants[variant]

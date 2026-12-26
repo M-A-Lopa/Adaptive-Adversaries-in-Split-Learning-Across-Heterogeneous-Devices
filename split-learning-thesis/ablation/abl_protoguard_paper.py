@@ -1,4 +1,4 @@
-from all_defences.protoguard_sl_paper import ProtoGuardSLPaper
+from existing_defense.protoguard_sl_paper import ProtoGuardSLPaper
 import abl_common as C
 from config import Config
 

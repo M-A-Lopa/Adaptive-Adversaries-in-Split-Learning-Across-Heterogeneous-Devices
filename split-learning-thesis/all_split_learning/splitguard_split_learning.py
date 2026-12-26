@@ -6,7 +6,7 @@ import pandas as pd
 from tqdm import tqdm
 
 from config import Config
-from all_defences.splitguard_defense import A_ESTIMATORS
+from existing_defense.splitguard_defense import A_ESTIMATORS
 
 
 class SplitGuardTrainer:

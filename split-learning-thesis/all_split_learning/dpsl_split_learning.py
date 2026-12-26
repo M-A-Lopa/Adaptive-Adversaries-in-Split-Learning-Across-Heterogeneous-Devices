@@ -1,5 +1,3 @@
-
-
 import torch
 import torch.optim as optim
 import pandas as pd
@@ -9,14 +7,12 @@ from all_split_learning.split_learning import SplitLearningTrainer
 
 
 class DPSLSplitLearningTrainer(SplitLearningTrainer):
-
     def __init__(self, client_model, server_model, train_loader, test_loader,
                  epochs=100, run_name='dpsl'):
         self.epochs = epochs
         self.run_name = run_name
-        Config.EPOCHS = epochs                      # used by the parent's progress bar
+        Config.EPOCHS = epochs
 
-        # Materialise LazyLinear in the server BEFORE the optimiser is created
         device = torch.device(Config.DEVICE if torch.cuda.is_available() else 'cpu')
         client_model.to(device).eval(); server_model.to(device).eval()
         x0 = next(iter(train_loader))[0][:2].to(device)
@@ -25,7 +21,6 @@ class DPSLSplitLearningTrainer(SplitLearningTrainer):
 
         super().__init__(client_model, server_model, train_loader, test_loader)
 
-        # Paper: Adam (default params) + cosine annealing, T_max = number of epochs
         self.client_scheduler = optim.lr_scheduler.CosineAnnealingLR(self.client_optimizer, T_max=epochs)
         self.server_scheduler = optim.lr_scheduler.CosineAnnealingLR(self.server_optimizer, T_max=epochs)
 

@@ -4,17 +4,10 @@ from tqdm import tqdm
 
 from config import Config
 from all_split_learning.split_learning import SplitLearningTrainer
-from all_defences.r3elu_defense import R3eLU
+from existing_defense.r3elu_defense import R3eLU
 
 
 class R3eLUSplitLearningTrainer(SplitLearningTrainer):
-    """
-    Vanilla SL training loop with the R3eLU privacy tunnel of Mao et al.:
-      guest : smashed = R3eLU-forward( client(x) )                         (Alg. 1, protects the guest)
-      host  : grad    = R3eLU-backward( dL/d smashed )  before sending it  (Alg. 2, protects the host)
-    The perturbation is also active at test time — the guest never sends raw activations.
-    """
-
     def __init__(self, client_model, server_model, train_loader, test_loader, mechanism, tag="r3elu"):
         super().__init__(client_model, server_model, train_loader, test_loader)
         self.mech = mechanism
@@ -31,9 +24,9 @@ class R3eLUSplitLearningTrainer(SplitLearningTrainer):
             inputs, labels = inputs.to(self.device), labels.to(self.device)
 
             self.client_optimizer.zero_grad()
-            smashed = self.r3elu(self.client_model(inputs))                       # guest side
+            smashed = self.r3elu(self.client_model(inputs))
 
-            smashed_server = smashed.detach().requires_grad_(True)                # host side
+            smashed_server = smashed.detach().requires_grad_(True)
             self.server_optimizer.zero_grad()
             outputs = self.server_model(smashed_server)
             loss = self.criterion(outputs, labels)
@@ -42,8 +35,8 @@ class R3eLUSplitLearningTrainer(SplitLearningTrainer):
 
             grad = smashed_server.grad
             if self.mech.protect_backward:
-                grad = self.mech.backward_perturb(grad)                           # host perturbs before sending
-            smashed.backward(grad)                                                # guest back-propagates
+                grad = self.mech.backward_perturb(grad)
+            smashed.backward(grad)
             self.client_optimizer.step()
             self.mech.end_iteration()
 

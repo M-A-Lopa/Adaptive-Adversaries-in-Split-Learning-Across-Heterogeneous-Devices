@@ -1,48 +1,10 @@
-"""
-Paper-exact re-implementation of:
-
-    N. D. Pham, K. T. Phan, N. Chilamkurti,
-    "Enhancing Accuracy-Privacy Trade-off in Differentially Private Split Learning,"
-    arXiv:2310.14434 (v3, Oct 2024) / IEEE TETCI vol. 9, no. 1.
-
-Components (section of the paper in brackets):
-
-  1. sigma_from_epsilon / GaussianDPNoise        [II-C, Eq. 3]
-       Clamp the layer output to [0, 1] (1-sensitive), then add N(0, sigma^2)
-       element-wise with sigma^2 = 2 s^2 log(1.25/delta) / eps^2.
-
-  2. DPClientModel                               [IV-B, IV-C, V-B]
-       Wraps a PyramidCNN / KAGN client and injects the Gaussian mechanism at
-       ANY local layer ("Input", "Conv(1)", "ReLU(1)", "MaxP(1)", ...).
-       Default = the split layer, which the paper recommends.
-
-  3. ResizedDPClientModel + build_full_server    [IV-D, Eq. 7, V-C]
-       h~ = (g o f) o (f' o F): the client appends one ConvTranspose2d (f')
-       that maps the noisy smashed data back to the input size; the server
-       runs the FULL model (g o f) on it.
-
-  4. NoiseReviewServer                           [III-B, Alg. 2, Eq. 5-6]
-       Server duplicates the incoming smashed data, adds extra noise with
-       sigma_hat^2 = sigma_j^2 - sigma_i^2 (sigma_j = noisiest client), trains
-       on the concatenation, and slices the split-layer gradient back to the
-       original batch size before returning it.
-
-The multi-client sequential trainer (Alg. 1) lives in
-all_split_learning/pham_multiclient_sl.py.
-"""
-
 import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-# ════════════════════════════════════════════════════════════════════
-# 1. Gaussian mechanism (Eq. 3)
-# ════════════════════════════════════════════════════════════════════
-
 def sigma_from_epsilon(epsilon, delta=1e-5, sensitivity=1.0):
-    """sigma = sqrt(2 s^2 log(1.25/delta)) / eps.  epsilon=None -> no DP (sigma=0)."""
     if epsilon is None:
         return 0.0
     assert epsilon > 0, "epsilon must be > 0"
@@ -51,7 +13,6 @@ def sigma_from_epsilon(epsilon, delta=1e-5, sensitivity=1.0):
 
 
 class GaussianDPNoise(nn.Module):
-
     def __init__(self, epsilon=None, delta=1e-5, sensitivity=1.0,
                  clamp=True, noise_at_eval=True):
         super().__init__()
@@ -60,7 +21,7 @@ class GaussianDPNoise(nn.Module):
         self.sensitivity = sensitivity
         self.clamp = clamp
         self.noise_at_eval = noise_at_eval
-        self.active = True          # False -> clamp only (deterministic part of the mechanism)
+        self.active = True
         self.sigma = sigma_from_epsilon(epsilon, delta, sensitivity)
 
     def set_epsilon(self, epsilon):
@@ -87,10 +48,6 @@ class GaussianDPNoise(nn.Module):
         return f"epsilon={self.epsilon}, delta={self.delta}, sigma={self.sigma:.4f}"
 
 
-# ════════════════════════════════════════════════════════════════════
-# 2. Client with noise at any local layer (Sec. IV)
-# ════════════════════════════════════════════════════════════════════
-
 _DATASET_STATS = {
     'CIFAR10': ((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)),
     'MNIST':   ((0.1307,), (0.3081,)),
@@ -98,7 +55,6 @@ _DATASET_STATS = {
 
 
 def _layer_tag(module):
-    """Short name used in the paper's plots: Conv, ReLU, MaxP, ..."""
     name = type(module).__name__
     if name.startswith('KAGNConv'):
         return 'KAGN'
@@ -117,11 +73,10 @@ def flatten_client_layers(client_model):
 
 
 class DPClientModel(nn.Module):
-
     def __init__(self, base_client, epsilon=None, delta=1e-5,
                  noise_location='split', dataset='CIFAR10', noise_at_eval=True):
         super().__init__()
-        self.client_layers = base_client.client_layers          # registered FIRST
+        self.client_layers = base_client.client_layers
         self.noise = GaussianDPNoise(epsilon, delta, noise_at_eval=noise_at_eval)
         self.dataset = dataset
         named = flatten_client_layers(base_client)
@@ -135,7 +90,7 @@ class DPClientModel(nn.Module):
 
         if noise_location != 'Input':
             target = named[self.layer_names.index(noise_location)][1]
-            target.register_forward_hook(self.noise._hook)    # bound method -> deepcopy-safe
+            target.register_forward_hook(self.noise._hook)
 
         mean, std = _DATASET_STATS[dataset]
         self.register_buffer('mean', torch.tensor(mean).view(1, -1, 1, 1), persistent=False)
@@ -156,8 +111,6 @@ class DPClientModel(nn.Module):
         self.noise.set_epsilon(epsilon)
 
     def _input_noise(self, x):
-        # images are normalised by the loader; the paper's [0,1] clamp is meant
-        # for pixel space, so go to [0,1], apply the mechanism, and come back
         x01 = self.noise(x * self.std + self.mean)
         return (x01 - self.mean) / self.std
 
@@ -175,12 +128,7 @@ class DPClientModel(nn.Module):
             self.noise.active = prev
 
 
-# ════════════════════════════════════════════════════════════════════
-# 3. Smashed-data resizing with ConvTranspose (Sec. IV-D, Eq. 7)
-# ════════════════════════════════════════════════════════════════════
-
 def _deconv_geometry(in_size, out_size):
-
     if in_size > out_size:
         raise ValueError(f"smashed spatial size {in_size} > input size {out_size}; cannot up-sample")
     stride = out_size // in_size
@@ -189,8 +137,6 @@ def _deconv_geometry(in_size, out_size):
 
 
 class ResizedDPClientModel(DPClientModel):
-   
-
     def __init__(self, base_client, input_shape, epsilon=None, delta=1e-5,
                  dataset='CIFAR10', noise_at_eval=True):
         super().__init__(base_client, epsilon, delta, 'split', dataset, noise_at_eval)
@@ -212,12 +158,6 @@ class ResizedDPClientModel(DPClientModel):
 
 
 class NoiseFreeView(nn.Module):
-    """
-    Shares the weights of a trained DP client but runs it with the noise off
-    (clamp kept). This is the model a WHITE-BOX attacker optimises through:
-    it knows the weights and the mechanism, but not the random noise draw.
-    """
-
     def __init__(self, dp_client):
         super().__init__()
         self.dp = dp_client
@@ -227,8 +167,6 @@ class NoiseFreeView(nn.Module):
 
 
 class FullModelServer(nn.Module):
-    """g o f : the complete (unsplit) network, run on the up-sampled smashed data."""
-
     def __init__(self, full_client_part, server_part):
         super().__init__()
         self.f = full_client_part
@@ -239,10 +177,6 @@ class FullModelServer(nn.Module):
 
 
 def build_full_server(model_name, cut_layer, in_channels, num_classes, degree=3):
-    """
-    Server side of Eq. 7. The server gets a fresh copy of the client layers (f)
-    plus its usual layers (g), i.e. the whole PyramidCNN / KAGN.
-    """
     if model_name == 'PyramidCNN':
         from all_model.pyramid_cnn import PyramidCNNClientModel, PyramidCNNServerModel
         f = PyramidCNNClientModel(cut_layer=cut_layer, in_channels=in_channels)
@@ -256,12 +190,7 @@ def build_full_server(model_name, cut_layer, in_channels, num_classes, degree=3)
     return FullModelServer(f, g)
 
 
-# ════════════════════════════════════════════════════════════════════
-# 4. Server-side review of noise distributions (Sec. III-B, Alg. 2)
-# ════════════════════════════════════════════════════════════════════
-
 class NoiseReviewServer:
-
     def __init__(self, client_sigmas, enabled=True):
         self.enabled = enabled
         self.sigma_max = max(client_sigmas) if client_sigmas else 0.0
@@ -270,7 +199,6 @@ class NoiseReviewServer:
         return math.sqrt(max(self.sigma_max ** 2 - sigma_i ** 2, 0.0))
 
     def prepare(self, smashed, labels, sigma_i):
-        """Returns (server_input, server_labels, original_batch_size)."""
         B = smashed.size(0)
         s_hat = self.sigma_hat(sigma_i)
         if not self.enabled or s_hat == 0.0:
@@ -282,10 +210,6 @@ class NoiseReviewServer:
     def slice_gradient(grad, B):
         return grad[:B]
 
-
-# ════════════════════════════════════════════════════════════════════
-# Convenience builders
-# ════════════════════════════════════════════════════════════════════
 
 def build_base_split(model_name, cut_layer, in_channels, num_classes, degree=3):
     if model_name == 'PyramidCNN':
@@ -300,7 +224,6 @@ def build_base_split(model_name, cut_layer, in_channels, num_classes, degree=3):
 
 
 def upgrade_client_state(state):
-
     out = {}
     for k, v in state.items():
         if k.startswith('inner.'):
@@ -314,7 +237,6 @@ def upgrade_client_state(state):
 
 
 def dpsl_run_name(model_cut_layer, epsilon, noise_location='split', resize=False):
-    """Shared naming for checkpoints / result folders across the DP-SL runners."""
     import re
     loc = 'resize' if resize else re.sub(r'[()]', '', noise_location)
     return f"dpsl_{loc}_cut{model_cut_layer}_" + ('nonoise' if epsilon is None else f"eps{epsilon:g}")
@@ -322,7 +244,6 @@ def dpsl_run_name(model_cut_layer, epsilon, noise_location='split', resize=False
 
 def build_dp_split(model_name, cut_layer, dataset, num_classes, epsilon=None, delta=1e-5,
                    noise_location='split', resize=False, degree=3):
-    
     in_ch = 1 if dataset == 'MNIST' else 3
     hw = 28 if dataset == 'MNIST' else 32
     base_c, base_s = build_base_split(model_name, cut_layer, in_ch, num_classes, degree)

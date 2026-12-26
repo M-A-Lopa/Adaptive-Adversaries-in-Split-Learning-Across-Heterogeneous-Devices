@@ -1,57 +1,93 @@
 import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 from torch.utils.data import TensorDataset, DataLoader
 
-from all_model.ressfl_models import custom_AE, xavier_init
 from util.ae_decoder_metric import WindowedSSIM, denormalize
 from config import Config
 
+AE_LR = 1e-3
+AE_WEIGHT_DECAY = 1e-5
+AE_WIDTH = 128
+AE_COLLAPSE_STD = 1e-2
+AE_BATCHNORM = False
+LAST_HISTORY = {'epoch': [], 'val_mse': []}
+
+
 def _kaiming_init(m):
     if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
-        nn.init.kaiming_normal_(m.weight, nonlinearity='relu')
+        nn.init.kaiming_normal_(m.weight, a=0.2, nonlinearity='leaky_relu')
         if m.bias is not None:
             nn.init.zeros_(m.bias)
 
 
-class _AEWithBilinearFinal(nn.Module):
+def _as_map(z):
+    return z if z.dim() == 4 else z.reshape(z.shape[0], -1, 1, 1)
 
-    def __init__(self, input_nc, output_nc, input_dim, intermediate_dim, target_dim, activation='sigmoid'):
+
+def _norm(c):
+    return nn.BatchNorm2d(c) if AE_BATCHNORM else nn.Identity()
+
+
+class _Standardize(nn.Module):
+
+    def __init__(self, mean, std):
         super().__init__()
-        self.ae = custom_AE(input_nc=input_nc, output_nc=output_nc, input_dim=input_dim, output_dim=intermediate_dim, activation='relu')
-        self.final = nn.Sequential(
-            nn.Upsample(size=(target_dim, target_dim),
-                        mode='bilinear', align_corners=False),
-            nn.Sigmoid() if activation == 'sigmoid' else nn.Tanh()
+        self.register_buffer('mean', mean)
+        self.register_buffer('std', std)
+
+    def forward(self, z):
+        return (_as_map(z) - self.mean) / self.std
+
+
+class _UpBlock(nn.Module):
+
+    def __init__(self, cin, cout):
+        super().__init__()
+        self.body = nn.Sequential(
+            nn.ConvTranspose2d(cin, cout, kernel_size=4, stride=2, padding=1),
+            _norm(cout),
+            nn.LeakyReLU(0.2),
+            nn.Conv2d(cout, cout, kernel_size=3, padding=1),
+            _norm(cout),
+            nn.LeakyReLU(0.2)
         )
-        self.apply(_kaiming_init)
 
     def forward(self, x):
-        return self.final(self.ae(x))
+        return self.body(x)
 
 
-def _build_ae_for_shape(smashed_shape, original_channels, original_spatial, activation='sigmoid'):
+class InversionDecoder(nn.Module):
 
-    input_nc  = smashed_shape[1]   
-    input_dim = smashed_shape[2]  
+    def __init__(self, in_channels, in_spatial, out_channels, out_spatial, width=AE_WIDTH):
+        super().__init__()
+        self.out_spatial = out_spatial
+        steps = max(0, math.ceil(math.log2(out_spatial / in_spatial) - 1e-6))
+        layers = [nn.Conv2d(in_channels, width, kernel_size=3, padding=1), _norm(width), nn.LeakyReLU(0.2)]
+        c = width
+        for _ in range(steps):
+            nxt = max(c // 2, 32)
+            layers.append(_UpBlock(c, nxt))
+            c = nxt
+        self.body = nn.Sequential(*layers)
+        self.head = nn.Conv2d(c, out_channels, kernel_size=3, padding=1)
+        self.apply(_kaiming_init)
 
-    ratio     = original_spatial / input_dim
-    log2_ratio = math.log2(ratio)
+    def forward(self, z):
+        h = self.body(_as_map(z))
+        if h.shape[-1] != self.out_spatial or h.shape[-2] != self.out_spatial:
+            h = F.interpolate(h, size=(self.out_spatial, self.out_spatial), mode='bilinear', align_corners=False)
+        return torch.sigmoid(self.head(h))
 
-    if abs(log2_ratio - round(log2_ratio)) < 0.05:
 
-        ae = custom_AE(input_nc=input_nc, output_nc=original_channels, input_dim=input_dim, output_dim=original_spatial, activation=activation)
-        ae.apply(_kaiming_init)
-        return ae
-    
-    else:
-
-        upsample_steps  = int(log2_ratio)            
-        intermediate_dim = input_dim * (2 ** upsample_steps)
-        return _AEWithBilinearFinal( input_nc=input_nc, output_nc=original_channels, input_dim=input_dim, intermediate_dim=intermediate_dim, target_dim=original_spatial, activation=activation)
+def _build_ae_for_shape(smashed_shape, original_channels, original_spatial, mean, std):
+    channels = smashed_shape[1] if len(smashed_shape) == 4 else int(np.prod(smashed_shape[1:]))
+    spatial = smashed_shape[2] if len(smashed_shape) == 4 else 1
+    return nn.Sequential(_Standardize(mean, std), InversionDecoder(channels, spatial, original_channels, original_spatial))
 
 
 def _detect_smashed_shape(client_model, data_loader, preprocess_fn, device):
@@ -64,95 +100,96 @@ def _detect_smashed_shape(client_model, data_loader, preprocess_fn, device):
                 inputs = preprocess_fn(inputs)
         with torch.no_grad():
             smashed = client_model(inputs)
-        return smashed.shape  
+        return smashed.shape
     raise ValueError("Empty data loader — cannot detect smashed shape.")
 
 
+def _collect_pairs(client_model, loader, preprocess_fn, device, dataset, max_batches):
+    imgs, smashed_all = [], []
+    with torch.no_grad():
+        for batch_idx, (inputs, _) in enumerate(loader):
+            if batch_idx >= max_batches:
+                break
+            inputs = inputs.to(device)
+            processed = preprocess_fn(inputs) if preprocess_fn is not None else inputs
+            smashed = client_model(processed)
+            imgs.append(denormalize(inputs, dataset).cpu())
+            smashed_all.append(_as_map(smashed).float().cpu())
+    return torch.cat(imgs, dim=0), torch.cat(smashed_all, dim=0)
 
-def run_ae_decoder_attack(client_model, train_loader, test_loader, device, dataset, preprocess_fn=None, ae_epochs=50, ae_batch_size=32, collect_train_batches=80, collect_test_batches=32, label='AE Decoder'):
+
+def _channel_stats(smashed):
+    mean = smashed.mean(dim=(0, 2, 3), keepdim=True)
+    std = smashed.std(dim=(0, 2, 3), keepdim=True).clamp_min(1e-6)
+    return mean[0:1], std[0:1]
+
+
+def run_ae_decoder_attack(client_model, train_loader, test_loader, device, dataset, preprocess_fn=None, ae_epochs=50, ae_batch_size=32, collect_train_batches=250, collect_test_batches=32, label='AE Decoder'):
 
     print("\n" + "=" * 60)
     print(f"  AE DECODER ATTACK — {label}")
     print("=" * 60)
-    print(f"  Training fresh AE for {ae_epochs} epochs")
+    print(f"  Training fresh decoder for {ae_epochs} epochs")
     print(f"  Dataset : {dataset}")
 
     client_model.eval()
 
     original_channels = 1 if dataset == 'MNIST' else 3
-    original_spatial  = 28 if dataset == 'MNIST' else 32
+    original_spatial = 28 if dataset == 'MNIST' else 32
 
     smashed_shape = _detect_smashed_shape(client_model, train_loader, preprocess_fn, device)
     print(f"  Smashed data shape : {list(smashed_shape)}")
 
-    all_imgs    = []
-    all_smashed = []
-
-    with torch.no_grad():
-        for batch_idx, (inputs, _) in enumerate(train_loader):
-            if batch_idx >= collect_train_batches:
-                break
-            inputs = inputs.to(device)
-
-            if preprocess_fn is not None:
-                processed = preprocess_fn(inputs)
-            else:
-                processed = inputs
-
-            smashed = client_model(processed)
-
-            imgs_dn = denormalize(inputs, dataset)
-
-            all_imgs.append(imgs_dn.cpu())
-            all_smashed.append(smashed.cpu())
-
-    all_imgs    = torch.cat(all_imgs,    dim=0)
-    all_smashed = torch.cat(all_smashed, dim=0)
+    all_imgs, all_smashed = _collect_pairs(client_model, train_loader, preprocess_fn, device, dataset, collect_train_batches)
     print(f"  Collected {len(all_imgs)} training pairs")
 
-    n_train  = int(0.9 * len(all_imgs))
-    ae_train = DataLoader(TensorDataset(all_imgs[:n_train], all_smashed[:n_train]), batch_size=ae_batch_size, shuffle=True)
+    n_train = int(0.9 * len(all_imgs))
+    mean, std = _channel_stats(all_smashed[:n_train])
+    ae_train = DataLoader(TensorDataset(all_imgs[:n_train], all_smashed[:n_train]), batch_size=ae_batch_size, shuffle=True, drop_last=True)
     ae_val = DataLoader(TensorDataset(all_imgs[n_train:], all_smashed[n_train:]), batch_size=ae_batch_size, shuffle=False)
 
-    attack_ae        = _build_ae_for_shape(smashed_shape, original_channels, original_spatial, activation='sigmoid').to(device)
-    ae_optimizer     = torch.optim.Adam(attack_ae.parameters(), lr=1e-3)
-    mse_criterion    = nn.MSELoss()
-    ssim_criterion   = WindowedSSIM().to(device)
+    attack_ae = _build_ae_for_shape(all_smashed.shape, original_channels, original_spatial, mean, std).to(device)
+    ae_optimizer = torch.optim.Adam(attack_ae.parameters(), lr=AE_LR, weight_decay=AE_WEIGHT_DECAY)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(ae_optimizer, T_max=max(ae_epochs, 1))
+    mse_criterion = nn.MSELoss()
+    ssim_criterion = WindowedSSIM().to(device)
 
-    print(f"  AE decoder params  : "
-          f"{sum(p.numel() for p in attack_ae.parameters()):,}")
+    print(f"  AE decoder params  : {sum(p.numel() for p in attack_ae.parameters()):,}")
 
-    best_val_mse  = float('inf')
+    best_val_mse = float('inf')
     best_ae_state = None
+    LAST_HISTORY['epoch'] = []
+    LAST_HISTORY['val_mse'] = []
 
     for epoch in range(ae_epochs):
         attack_ae.train()
         for imgs, smashed in ae_train:
-            imgs    = imgs.to(device)
+            imgs = imgs.to(device)
             smashed = smashed.to(device)
             ae_optimizer.zero_grad()
-            recon = attack_ae(smashed)
-            loss  = mse_criterion(recon, imgs)
+            loss = mse_criterion(attack_ae(smashed), imgs)
             loss.backward()
             ae_optimizer.step()
+        scheduler.step()
 
         attack_ae.eval()
-        val_mse = 0.0
+        val_sum, val_n = 0.0, 0
         with torch.no_grad():
             for imgs, smashed in ae_val:
-                imgs    = imgs.to(device)
-                smashed = smashed.to(device)
-                recon   = attack_ae(smashed)
-                val_mse += mse_criterion(recon, imgs).item()
-        val_mse /= max(len(ae_val), 1)
+                imgs = imgs.to(device)
+                recon = attack_ae(smashed.to(device))
+                val_sum += F.mse_loss(recon, imgs, reduction='sum').item()
+                val_n += imgs.numel()
+        val_mse = val_sum / max(val_n, 1)
+        LAST_HISTORY['epoch'].append(epoch + 1)
+        LAST_HISTORY['val_mse'].append(val_mse)
 
         if val_mse < best_val_mse:
-            best_val_mse  = val_mse
+            best_val_mse = val_mse
             best_ae_state = {k: v.clone() for k, v in attack_ae.state_dict().items()}
 
         if (epoch + 1) % 10 == 0 or epoch == 0:
-            print(f"  Epoch {epoch+1:3d}/{ae_epochs} | "
-                  f"Val MSE: {val_mse:.5f}")
+            print(f"  Epoch {epoch+1:3d}/{ae_epochs} | Val MSE: {val_mse:.5f}")
 
     if best_ae_state is not None:
         attack_ae.load_state_dict(best_ae_state)
@@ -160,71 +197,51 @@ def run_ae_decoder_attack(client_model, train_loader, test_loader, device, datas
 
     print(f"  Training complete. Best Val MSE: {best_val_mse:.5f}")
 
-    test_imgs    = []
-    test_smashed = []
-
-    with torch.no_grad():
-        for batch_idx, (inputs, _) in enumerate(test_loader):
-            if batch_idx >= collect_test_batches:
-                break
-            inputs = inputs.to(device)
-
-            if preprocess_fn is not None:
-                processed = preprocess_fn(inputs)
-            else:
-                processed = inputs
-
-            smashed = client_model(processed)
-            imgs_dn = denormalize(inputs, dataset)
-
-            test_imgs.append(imgs_dn.cpu())
-            test_smashed.append(smashed.cpu())
-
-    test_imgs    = torch.cat(test_imgs,    dim=0)
-    test_smashed = torch.cat(test_smashed, dim=0)
-
+    test_imgs, test_smashed = _collect_pairs(client_model, test_loader, preprocess_fn, device, dataset, collect_test_batches)
     test_dset = DataLoader(TensorDataset(test_imgs, test_smashed), batch_size=ae_batch_size, shuffle=False)
 
-    all_mse  = []
-    all_ssim = []
-    all_psnr = []
+    mean_image = all_imgs[:n_train].mean(dim=0, keepdim=True).to(device)
 
-    originals_vis     = []
-    reconstructed_vis = []
+    all_mse, all_ssim, all_psnr = [], [], []
+    floor_ssim, floor_psnr = [], []
+    recon_all = []
+    originals_vis, reconstructed_vis = [], []
     first_batch_saved = False
 
     with torch.no_grad():
         for imgs, smashed in test_dset:
-            imgs    = imgs.to(device)
-            smashed = smashed.to(device)
-            recon   = attack_ae(smashed)
+            imgs = imgs.to(device)
+            recon = attack_ae(smashed.to(device))
+            recon_all.append(recon.cpu())
 
             if not first_batch_saved:
-                originals_vis     = imgs[:8].cpu()
+                originals_vis = imgs[:8].cpu()
                 reconstructed_vis = recon[:8].cpu()
                 first_batch_saved = True
 
             for i in range(imgs.shape[0]):
-                mse_val  = torch.mean((imgs[i] - recon[i]) ** 2).item()
-                ssim_val = ssim_criterion(
-                    imgs[i].unsqueeze(0), recon[i].unsqueeze(0)
-                ).item()
-                psnr_val = 10 * np.log10(1.0 / (mse_val + 1e-10))
+                mse_val = torch.mean((imgs[i] - recon[i]) ** 2).item()
                 all_mse.append(mse_val)
-                all_ssim.append(ssim_val)
-                all_psnr.append(psnr_val)
+                all_psnr.append(10 * np.log10(1.0 / (mse_val + 1e-10)))
+                all_ssim.append(ssim_criterion(imgs[i].unsqueeze(0), recon[i].unsqueeze(0)).item())
+                floor_mse = torch.mean((imgs[i] - mean_image[0]) ** 2).item()
+                floor_psnr.append(10 * np.log10(1.0 / (floor_mse + 1e-10)))
+                floor_ssim.append(ssim_criterion(imgs[i].unsqueeze(0), mean_image).item())
 
-    summary = {'mean_mse'  : float(np.mean(all_mse)), 'mean_ssim' : float(np.mean(all_ssim)), 'mean_psnr' : float(np.mean(all_psnr))}
+    recon_std = float(torch.cat(recon_all, dim=0).std(dim=0).mean().item())
+
+    summary = {'mean_mse': float(np.mean(all_mse)), 'mean_ssim': float(np.mean(all_ssim)), 'mean_psnr': float(np.mean(all_psnr)),
+               'floor_ssim': float(np.mean(floor_ssim)), 'floor_psnr': float(np.mean(floor_psnr)), 'recon_std': recon_std}
 
     print("\n" + "=" * 60)
     print(f"  {label} RESULTS")
     print("=" * 60)
     print(f"  MSE  : {summary['mean_mse']:.5f}")
-    print(f"  PSNR : {summary['mean_psnr']:.2f} dB")
-    print(f"  SSIM : {summary['mean_ssim']:.4f}")
-    tag = "✓ below 0.3 — attack defeated" if summary['mean_ssim'] < 0.3 \
-          else "above 0.3 — partial reconstruction"
-    print(f"  Note : {tag}")
+    print(f"  PSNR : {summary['mean_psnr']:.2f} dB   (mean-image floor {summary['floor_psnr']:.2f} dB)")
+    print(f"  SSIM : {summary['mean_ssim']:.4f}   (mean-image floor {summary['floor_ssim']:.4f})")
+    print(f"  Output spread across images : {recon_std:.4f}")
+    if recon_std < AE_COLLAPSE_STD:
+        print("  Warning : decoder output is nearly identical for every image (no information recovered)")
     print("=" * 60)
 
     return summary, originals_vis, reconstructed_vis
@@ -234,7 +251,7 @@ def save_ae_attack_visualization(originals, reconstructed, baseline_summary, def
 
     num = min(8, len(originals))
     fig = plt.figure(figsize=(num * 2, 5))
-    gs  = gridspec.GridSpec(2, num, hspace=0.35)
+    gs = gridspec.GridSpec(2, num, hspace=0.35)
 
     for i in range(num):
         ax1 = fig.add_subplot(gs[0, i])
@@ -255,8 +272,7 @@ def save_ae_attack_visualization(originals, reconstructed, baseline_summary, def
             ax2.imshow(np.clip(rec, 0, 1))
         ax2.axis('off')
         if i == 0:
-            ax2.set_title('Reconstructed\n(AE Decoder)',
-                          fontsize=10, fontweight='bold')
+            ax2.set_title('Reconstructed\n(AE Decoder)', fontsize=10, fontweight='bold')
 
     plt.suptitle(
         f'AE Decoder Attack vs {defense_name} — {dataset}\n'
@@ -264,9 +280,9 @@ def save_ae_attack_visualization(originals, reconstructed, baseline_summary, def
         f'SSIM={baseline_summary["mean_ssim"]:.4f} | '
         f'{defense_name}: PSNR={defense_summary["mean_psnr"]:.2f}dB '
         f'SSIM={defense_summary["mean_ssim"]:.4f}',
-        fontsize=10, fontweight='bold' )
+        fontsize=10, fontweight='bold')
 
-    tag  = defense_name.lower().replace(' ', '_')
+    tag = defense_name.lower().replace(' ', '_')
     path = f"{results_dir}/ae_decoder_{tag}_{dataset}.png"
     plt.savefig(path, dpi=150, bbox_inches='tight')
     plt.close()

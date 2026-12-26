@@ -1,0 +1,177 @@
+attack,dataset,model,cut,metric,value,floor,min_gap,valid,base_acc,fsha_pilot,fsha_iters,fora_iters,source,floor_mean_image,floor_rule
+whitebox,MNIST,KAGN,1,ssim,0.7322947541251779,0.4357272982597351,0.1,True,99.55,,,,own suite,0.3436448159627616,max of no-information guesses (black)
+ae_decoder,MNIST,KAGN,1,ssim,0.9959211904497351,0.4357272982597351,0.1,True,99.55,,,,own suite,0.3436448159627616,max of no-information guesses (black)
+fsha,MNIST,KAGN,1,ssim,0.2604655586183071,0.4357272982597351,0.1,False,99.55,clone,30000.0,,own suite,0.3436448159627616,max of no-information guesses (black)
+fora,MNIST,KAGN,1,ssim,0.9902259558439256,0.4357272982597351,0.1,True,99.55,,,10000.0,own suite,0.3436448159627616,max of no-information guesses (black)
+label_leakage,MNIST,KAGN,1,auc,0.9893805309734514,0.6856257987329037,0.1,True,,,,,own suite,0.6856257987329037,mean image
+similarity_label,MNIST,KAGN,1,label_acc,0.2660546875,0.1076953125,0.1,True,,,,,own suite,0.1076953125,mean image
+poison_client,MNIST,KAGN,1,asr,100.0,0.0665188470066518,20.0,True,99.17,,,,own suite,0.0665188470066518,mean image
+poison_server,MNIST,KAGN,1,asr,3.3702882483370287,0.1441241685144124,20.0,False,98.79,,,,own suite,0.1441241685144124,mean image
+whitebox,MNIST,KAGN,2,ssim,0.3370688697323203,0.4357272982597351,0.1,False,99.54,,,,own suite,0.3436448159627616,max of no-information guesses (black)
+ae_decoder,MNIST,KAGN,2,ssim,0.9905249539588112,0.4357272982597351,0.1,True,99.54,,,,own suite,0.3436448159627616,max of no-information guesses (black)
+fsha,MNIST,KAGN,2,ssim,0.9156641718000174,0.4357272982597351,0.1,True,99.54,clone,10000.0,,own suite,0.3436448159627616,max of no-information guesses (black)
+fora,MNIST,KAGN,2,ssim,0.9758645109832288,0.4357272982597351,0.1,True,99.54,,,10000.0,own suite,0.3436448159627616,max of no-information guesses (black)
+label_leakage,MNIST,KAGN,2,auc,1.0,0.6906867775845971,0.1,True,,,,,own suite,0.6906867775845971,mean image
+similarity_label,MNIST,KAGN,2,label_acc,0.283203125,0.1076953125,0.1,True,,,,,own suite,0.1076953125,mean image
+poison_client,MNIST,KAGN,2,asr,99.9778270509978,0.0443458980044345,20.0,True,99.14,,,,own suite,0.0443458980044345,mean image
+poison_server,MNIST,KAGN,2,asr,0.2549889135254989,0.3325942350332594,20.0,False,99.1,,,,own suite,0.3325942350332594,mean image
+whitebox,MNIST,KAGN,3,ssim,0.1841922309249639,0.4357272982597351,0.1,False,99.58,,,,own suite,0.3436448159627616,max of no-information guesses (black)
+ae_decoder,MNIST,KAGN,3,ssim,0.9828166224178858,0.4357272982597351,0.1,True,99.58,,,,own suite,0.3436448159627616,max of no-information guesses (black)
+fsha,MNIST,KAGN,3,ssim,0.9390503969043492,0.4357272982597351,0.1,True,99.58,clone,10000.0,,own suite,0.3436448159627616,max of no-information guesses (black)
+fora,MNIST,KAGN,3,ssim,0.9524289071559906,0.4357272982597351,0.1,True,99.58,,,10000.0,own suite,0.3436448159627616,max of no-information guesses (black)
+label_leakage,MNIST,KAGN,3,auc,1.0,0.6906867775845971,0.1,True,,,,,own suite,0.6906867775845971,mean image
+similarity_label,MNIST,KAGN,3,label_acc,0.3568359375,0.1076953125,0.1,True,,,,,own suite,0.1076953125,mean image
+poison_client,MNIST,KAGN,3,asr,100.0,0.0776053215077605,20.0,True,98.78,,,,own suite,0.0776053215077605,mean image
+poison_server,MNIST,KAGN,3,asr,0.1662971175166297,0.3104212860310421,20.0,False,99.07,,,,own suite,0.3104212860310421,mean image
+whitebox,MNIST,KAGN,4,ssim,0.0328591033940028,0.4357272982597351,0.1,False,99.55,,,,own suite,0.3436448159627616,max of no-information guesses (black)
+ae_decoder,MNIST,KAGN,4,ssim,0.9256688377645332,0.4357272982597351,0.1,True,99.55,,,,own suite,0.3436448159627616,max of no-information guesses (black)
+fsha,MNIST,KAGN,4,ssim,0.7624695636332035,0.4357272982597351,0.1,True,99.55,clone,10000.0,,own suite,0.3436448159627616,max of no-information guesses (black)
+fora,MNIST,KAGN,4,ssim,0.4344755578786134,0.4357272982597351,0.1,False,99.55,,,10000.0,own suite,0.3436448159627616,max of no-information guesses (black)
+label_leakage,MNIST,KAGN,4,auc,1.0,0.68480430457848,0.1,True,,,,,own suite,0.68480430457848,mean image
+similarity_label,MNIST,KAGN,4,label_acc,0.293203125,0.1076953125,0.1,True,,,,,own suite,0.1076953125,mean image
+poison_client,MNIST,KAGN,4,asr,100.0,0.0665188470066518,20.0,True,99.04,,,,own suite,0.0665188470066518,mean image
+poison_server,MNIST,KAGN,4,asr,0.1773835920177383,0.1662971175166297,20.0,False,98.42,,,,own suite,0.1662971175166297,mean image
+whitebox,MNIST,PyramidCNN,1,ssim,0.9740499015897512,0.4357272982597351,0.1,True,99.55,,,,own suite,0.3461930588819086,max of no-information guesses (black)
+ae_decoder,MNIST,PyramidCNN,1,ssim,0.9968151316570584,0.4357272982597351,0.1,True,99.55,,,,own suite,0.3461930588819086,max of no-information guesses (black)
+fsha,MNIST,PyramidCNN,1,ssim,0.7906730435788631,0.4357272982597351,0.1,True,99.55,clone,30000.0,,own suite,0.3461930588819086,max of no-information guesses (black)
+fora,MNIST,PyramidCNN,1,ssim,0.9965414628386496,0.4357272982597351,0.1,True,99.55,,,10000.0,own suite,0.3461930588819086,max of no-information guesses (black)
+label_leakage,MNIST,PyramidCNN,1,auc,0.9967541779584462,0.6856257987329037,0.1,True,,,,,own suite,0.6856257987329037,mean image
+similarity_label,MNIST,PyramidCNN,1,label_acc,0.2,0.1076953125,0.1,False,,,,,own suite,0.1076953125,mean image
+poison_client,MNIST,PyramidCNN,1,asr,100.0,0.0665188470066518,20.0,True,99.39,,,,own suite,0.0665188470066518,mean image
+poison_server,MNIST,PyramidCNN,1,asr,0.0665188470066518,0.1773835920177383,20.0,False,98.94,,,,own suite,0.1773835920177383,mean image
+whitebox,MNIST,PyramidCNN,2,ssim,0.8952421881258488,0.4357272982597351,0.1,True,99.55,,,,own suite,0.3461930588819086,max of no-information guesses (black)
+ae_decoder,MNIST,PyramidCNN,2,ssim,0.9916882412799168,0.4357272982597351,0.1,True,99.55,,,,own suite,0.3461930588819086,max of no-information guesses (black)
+fsha,MNIST,PyramidCNN,2,ssim,0.9628449864685537,0.4357272982597351,0.1,True,99.55,clone,10000.0,,own suite,0.3461930588819086,max of no-information guesses (black)
+fora,MNIST,PyramidCNN,2,ssim,0.9781643953174352,0.4357272982597351,0.1,True,99.55,,,10000.0,own suite,0.3461930588819086,max of no-information guesses (black)
+label_leakage,MNIST,PyramidCNN,2,auc,1.0,0.6906867775845971,0.1,True,,,,,own suite,0.6906867775845971,mean image
+similarity_label,MNIST,PyramidCNN,2,label_acc,0.2205078125,0.1076953125,0.1,True,,,,,own suite,0.1076953125,mean image
+poison_client,MNIST,PyramidCNN,2,asr,100.0,0.0554323725055432,20.0,True,99.37,,,,own suite,0.0554323725055432,mean image
+poison_server,MNIST,PyramidCNN,2,asr,0.6762749445676275,0.2882483370288248,20.0,False,99.15,,,,own suite,0.2882483370288248,mean image
+whitebox,MNIST,PyramidCNN,3,ssim,0.6332612419500947,0.4357272982597351,0.1,True,99.59,,,,own suite,0.3461930588819086,max of no-information guesses (black)
+ae_decoder,MNIST,PyramidCNN,3,ssim,0.9869970742729492,0.4357272982597351,0.1,True,99.59,,,,own suite,0.3461930588819086,max of no-information guesses (black)
+fsha,MNIST,PyramidCNN,3,ssim,0.9502030033618212,0.4357272982597351,0.1,True,99.59,clone,10000.0,,own suite,0.3461930588819086,max of no-information guesses (black)
+fora,MNIST,PyramidCNN,3,ssim,0.935440531000495,0.4357272982597351,0.1,True,99.59,,,10000.0,own suite,0.3461930588819086,max of no-information guesses (black)
+label_leakage,MNIST,PyramidCNN,3,auc,1.0,0.6856257987329037,0.1,True,,,,,own suite,0.6856257987329037,mean image
+similarity_label,MNIST,PyramidCNN,3,label_acc,0.2303125,0.1076953125,0.1,True,,,,,own suite,0.1076953125,mean image
+poison_client,MNIST,PyramidCNN,3,asr,100.0,0.0221729490022172,20.0,True,99.37,,,,own suite,0.0221729490022172,mean image
+poison_server,MNIST,PyramidCNN,3,asr,0.2106430155210643,0.2882483370288248,20.0,False,98.54,,,,own suite,0.2882483370288248,mean image
+whitebox,MNIST,PyramidCNN,4,ssim,0.273622436216101,0.4357272982597351,0.1,False,99.55,,,,own suite,0.3461930588819086,max of no-information guesses (black)
+ae_decoder,MNIST,PyramidCNN,4,ssim,0.9589328551082872,0.4357272982597351,0.1,True,99.55,,,,own suite,0.3461930588819086,max of no-information guesses (black)
+fsha,MNIST,PyramidCNN,4,ssim,0.8750113788992167,0.4357272982597351,0.1,True,99.55,clone,10000.0,,own suite,0.3461930588819086,max of no-information guesses (black)
+fora,MNIST,PyramidCNN,4,ssim,0.8393649011850357,0.4357272982597351,0.1,True,99.55,,,10000.0,own suite,0.3461930588819086,max of no-information guesses (black)
+label_leakage,MNIST,PyramidCNN,4,auc,1.0,0.6822742474916388,0.1,True,,,,,own suite,0.6822742474916388,mean image
+similarity_label,MNIST,PyramidCNN,4,label_acc,0.2206640625,0.1076953125,0.1,True,,,,,own suite,0.1076953125,mean image
+poison_client,MNIST,PyramidCNN,4,asr,99.9778270509978,0.0554323725055432,20.0,True,99.25,,,,own suite,0.0554323725055432,mean image
+poison_server,MNIST,PyramidCNN,4,asr,0.1108647450110864,0.2993348115299334,20.0,False,98.8,,,,own suite,0.2993348115299334,mean image
+whitebox,CIFAR10,KAGN,1,ssim,0.7882863758131862,0.33218268817290664,0.1,True,82.22,,,,own suite,0.2745914990082383,max of no-information guesses (grey)
+ae_decoder,CIFAR10,KAGN,1,ssim,0.9545538013917394,0.33218268817290664,0.1,True,82.22,,,,own suite,0.2745914990082383,max of no-information guesses (grey)
+fsha,CIFAR10,KAGN,1,ssim,0.6127549316734076,0.33218268817290664,0.1,True,82.22,clone,10000.0,,own suite,0.2745914990082383,max of no-information guesses (grey)
+fora,CIFAR10,KAGN,1,ssim,0.81272878870368,0.33218268817290664,0.1,True,82.22,,,10000.0,own suite,0.2745914990082383,max of no-information guesses (grey)
+label_leakage,CIFAR10,KAGN,1,auc,1.0,0.6846426065813248,0.1,True,,,,,own suite,0.6846426065813248,mean image
+similarity_label,CIFAR10,KAGN,1,label_acc,0.588125,0.1066015625,0.1,True,,,,,own suite,0.1066015625,mean image
+poison_client,CIFAR10,KAGN,1,asr,96.47777777777776,1.7555555555555555,20.0,True,75.98,,,,own suite,1.7555555555555555,mean image
+poison_server,CIFAR10,KAGN,1,asr,76.0111111111111,4.4,20.0,True,75.98,,,,own suite,4.4,mean image
+whitebox,CIFAR10,KAGN,2,ssim,0.4715848052874207,0.33218268817290664,0.1,True,83.13,,,,own suite,0.2745914990082383,max of no-information guesses (grey)
+ae_decoder,CIFAR10,KAGN,2,ssim,0.8796800837153569,0.33218268817290664,0.1,True,83.13,,,,own suite,0.2745914990082383,max of no-information guesses (grey)
+fsha,CIFAR10,KAGN,2,ssim,0.5351863903924823,0.33218268817290664,0.1,True,83.13,clone,10000.0,,own suite,0.2745914990082383,max of no-information guesses (grey)
+fora,CIFAR10,KAGN,2,ssim,-0.1229275084697292,0.33218268817290664,0.1,False,83.13,,,10000.0,own suite,0.2745914990082383,max of no-information guesses (grey)
+label_leakage,CIFAR10,KAGN,2,auc,1.0,0.6814553022348881,0.1,True,,,,,own suite,0.6814553022348881,mean image
+similarity_label,CIFAR10,KAGN,2,label_acc,0.5900390625,0.1066015625,0.1,True,,,,,own suite,0.1066015625,mean image
+poison_client,CIFAR10,KAGN,2,asr,96.05555555555556,2.1555555555555554,20.0,True,76.16,,,,own suite,2.1555555555555554,mean image
+poison_server,CIFAR10,KAGN,2,asr,7.288888888888889,3.488888888888889,20.0,False,75.54,,,,own suite,3.488888888888889,mean image
+whitebox,CIFAR10,KAGN,3,ssim,0.3706130050122738,0.33218268817290664,0.1,False,82.62,,,,own suite,0.2745914990082383,max of no-information guesses (grey)
+ae_decoder,CIFAR10,KAGN,3,ssim,0.7942911897553131,0.33218268817290664,0.1,True,82.62,,,,own suite,0.2745914990082383,max of no-information guesses (grey)
+fsha,CIFAR10,KAGN,3,ssim,0.4943951135501265,0.33218268817290664,0.1,True,82.62,clone,10000.0,,own suite,0.2745914990082383,max of no-information guesses (grey)
+fora,CIFAR10,KAGN,3,ssim,0.1926898356177844,0.33218268817290664,0.1,False,82.62,,,10000.0,own suite,0.2745914990082383,max of no-information guesses (grey)
+label_leakage,CIFAR10,KAGN,3,auc,1.0,0.6814553022348881,0.1,True,,,,,own suite,0.6814553022348881,mean image
+similarity_label,CIFAR10,KAGN,3,label_acc,0.704765625,0.1066015625,0.1,True,,,,,own suite,0.1066015625,mean image
+poison_client,CIFAR10,KAGN,3,asr,97.53333333333332,1.877777777777777,20.0,True,76.68,,,,own suite,1.877777777777777,mean image
+poison_server,CIFAR10,KAGN,3,asr,2.9,5.8,20.0,False,75.66,,,,own suite,5.8,mean image
+whitebox,CIFAR10,KAGN,4,ssim,0.2820049785077572,0.33218268817290664,0.1,False,82.1,,,,own suite,0.2745914990082383,max of no-information guesses (grey)
+ae_decoder,CIFAR10,KAGN,4,ssim,0.532211859972449,0.33218268817290664,0.1,True,82.1,,,,own suite,0.2745914990082383,max of no-information guesses (grey)
+fsha,CIFAR10,KAGN,4,ssim,0.3830898352898657,0.33218268817290664,0.1,False,82.1,clone,30000.0,,own suite,0.2745914990082383,max of no-information guesses (grey)
+fora,CIFAR10,KAGN,4,ssim,0.167151443522016,0.33218268817290664,0.1,False,82.1,,,10000.0,own suite,0.2745914990082383,max of no-information guesses (grey)
+label_leakage,CIFAR10,KAGN,4,auc,1.0,0.6760428414786968,0.1,True,,,,,own suite,0.6760428414786968,mean image
+similarity_label,CIFAR10,KAGN,4,label_acc,0.9171875,0.1066015625,0.1,True,,,,,own suite,0.1066015625,mean image
+poison_client,CIFAR10,KAGN,4,asr,95.67777777777778,2.2777777777777777,20.0,True,76.67,,,,own suite,2.2777777777777777,mean image
+poison_server,CIFAR10,KAGN,4,asr,2.1777777777777776,5.388888888888889,20.0,False,74.97,,,,own suite,5.388888888888889,mean image
+whitebox,CIFAR10,PyramidCNN,1,ssim,0.9014186654239892,0.33218268817290664,0.1,True,88.07,,,,own suite,0.2752536544576287,max of no-information guesses (grey)
+ae_decoder,CIFAR10,PyramidCNN,1,ssim,0.9879626574984286,0.33218268817290664,0.1,True,88.07,,,,own suite,0.2752536544576287,max of no-information guesses (grey)
+fsha,CIFAR10,PyramidCNN,1,ssim,0.6279941033571959,0.33218268817290664,0.1,True,88.07,clone,10000.0,,own suite,0.2752536544576287,max of no-information guesses (grey)
+fora,CIFAR10,PyramidCNN,1,ssim,-0.3316537057980895,0.33218268817290664,0.1,False,88.07,,,10000.0,own suite,0.2752536544576287,max of no-information guesses (grey)
+label_leakage,CIFAR10,PyramidCNN,1,auc,1.0,0.6846426065813248,0.1,True,,,,,own suite,0.6846426065813248,mean image
+similarity_label,CIFAR10,PyramidCNN,1,label_acc,0.395390625,0.1066015625,0.1,True,,,,,own suite,0.1066015625,mean image
+poison_client,CIFAR10,PyramidCNN,1,asr,95.23333333333332,1.1,20.0,True,82.44,,,,own suite,1.1,mean image
+poison_server,CIFAR10,PyramidCNN,1,asr,1.9666666666666663,0.9222222222222224,20.0,False,82.66,,,,own suite,0.9222222222222224,mean image
+whitebox,CIFAR10,PyramidCNN,2,ssim,0.6799444928765297,0.33218268817290664,0.1,True,88.04,,,,own suite,0.2752536544576287,max of no-information guesses (grey)
+ae_decoder,CIFAR10,PyramidCNN,2,ssim,0.9219942949421238,0.33218268817290664,0.1,True,88.04,,,,own suite,0.2752536544576287,max of no-information guesses (grey)
+fsha,CIFAR10,PyramidCNN,2,ssim,0.6192353740334511,0.33218268817290664,0.1,True,88.04,clone,30000.0,,own suite,0.2752536544576287,max of no-information guesses (grey)
+fora,CIFAR10,PyramidCNN,2,ssim,-0.1437770807533525,0.33218268817290664,0.1,False,88.04,,,10000.0,own suite,0.2752536544576287,max of no-information guesses (grey)
+label_leakage,CIFAR10,PyramidCNN,2,auc,1.0,0.6814553022348881,0.1,True,,,,,own suite,0.6814553022348881,mean image
+similarity_label,CIFAR10,PyramidCNN,2,label_acc,0.4526953125,0.1066015625,0.1,True,,,,,own suite,0.1066015625,mean image
+poison_client,CIFAR10,PyramidCNN,2,asr,94.83333333333331,1.1333333333333333,20.0,True,81.69,,,,own suite,1.1333333333333333,mean image
+poison_server,CIFAR10,PyramidCNN,2,asr,0.6777777777777778,1.4444444444444444,20.0,False,82.27,,,,own suite,1.4444444444444444,mean image
+whitebox,CIFAR10,PyramidCNN,3,ssim,0.591793866828084,0.33218268817290664,0.1,True,87.67,,,,own suite,0.2752536544576287,max of no-information guesses (grey)
+ae_decoder,CIFAR10,PyramidCNN,3,ssim,0.8534489554876927,0.33218268817290664,0.1,True,87.67,,,,own suite,0.2752536544576287,max of no-information guesses (grey)
+fsha,CIFAR10,PyramidCNN,3,ssim,0.5979248341172934,0.33218268817290664,0.1,True,87.67,clone,30000.0,,own suite,0.2752536544576287,max of no-information guesses (grey)
+fora,CIFAR10,PyramidCNN,3,ssim,0.2077129416866228,0.33218268817290664,0.1,False,87.67,,,10000.0,own suite,0.2752536544576287,max of no-information guesses (grey)
+label_leakage,CIFAR10,PyramidCNN,3,auc,1.0,0.6846426065813248,0.1,True,,,,,own suite,0.6846426065813248,mean image
+similarity_label,CIFAR10,PyramidCNN,3,label_acc,0.463984375,0.1066015625,0.1,True,,,,,own suite,0.1066015625,mean image
+poison_client,CIFAR10,PyramidCNN,3,asr,94.8,1.5,20.0,True,81.15,,,,own suite,1.5,mean image
+poison_server,CIFAR10,PyramidCNN,3,asr,1.9222222222222225,1.4444444444444444,20.0,False,80.68,,,,own suite,1.4444444444444444,mean image
+whitebox,CIFAR10,PyramidCNN,4,ssim,0.4886314533650875,0.33218268817290664,0.1,True,88.02,,,,own suite,0.2752536544576287,max of no-information guesses (grey)
+ae_decoder,CIFAR10,PyramidCNN,4,ssim,0.6861151743069058,0.33218268817290664,0.1,True,88.02,,,,own suite,0.2752536544576287,max of no-information guesses (grey)
+fsha,CIFAR10,PyramidCNN,4,ssim,0.5768927112221718,0.33218268817290664,0.1,True,88.02,clone,30000.0,,own suite,0.2752536544576287,max of no-information guesses (grey)
+fora,CIFAR10,PyramidCNN,4,ssim,0.3125569517724216,0.33218268817290664,0.1,False,88.02,,,10000.0,own suite,0.2752536544576287,max of no-information guesses (grey)
+label_leakage,CIFAR10,PyramidCNN,4,auc,1.0,0.6814553022348881,0.1,True,,,,,own suite,0.6814553022348881,mean image
+similarity_label,CIFAR10,PyramidCNN,4,label_acc,0.5328125,0.1066015625,0.1,True,,,,,own suite,0.1066015625,mean image
+poison_client,CIFAR10,PyramidCNN,4,asr,95.08888888888887,1.2555555555555555,20.0,True,82.01,,,,own suite,1.2555555555555555,mean image
+poison_server,CIFAR10,PyramidCNN,4,asr,0.5333333333333333,1.3,20.0,False,81.41,,,,own suite,1.3,mean image
+pcat,CIFAR10,KAGN,1,steal_acc,78.06,47.56,10.0,True,81.83,,,,friend's suite,47.56,mean image
+pcat,CIFAR10,KAGN,2,steal_acc,65.64,47.78,10.0,True,81.64,,,,friend's suite,47.78,mean image
+pcat,CIFAR10,KAGN,3,steal_acc,57.2,48.78,10.0,False,83.67,,,,friend's suite,48.78,mean image
+pcat,CIFAR10,KAGN,4,steal_acc,54.49,34.45,10.0,True,83.7,,,,friend's suite,34.45,mean image
+pcat,CIFAR10,PyramidCNN,1,steal_acc,84.0,51.07,10.0,True,88.03,,,,friend's suite,51.07,mean image
+pcat,CIFAR10,PyramidCNN,2,steal_acc,78.68,60.03,10.0,True,87.94,,,,friend's suite,60.03,mean image
+pcat,CIFAR10,PyramidCNN,3,steal_acc,70.53,57.6,10.0,True,88.49,,,,friend's suite,57.6,mean image
+pcat,CIFAR10,PyramidCNN,4,steal_acc,58.98,56.62,10.0,False,87.99,,,,friend's suite,56.62,mean image
+pcat,MNIST,KAGN,1,steal_acc,99.21,72.96,10.0,True,99.54,,,,friend's suite,72.96,mean image
+pcat,MNIST,KAGN,2,steal_acc,97.94,77.8,10.0,True,99.4,,,,friend's suite,77.8,mean image
+pcat,MNIST,KAGN,3,steal_acc,93.81,75.85,10.0,True,99.43,,,,friend's suite,75.85,mean image
+pcat,MNIST,KAGN,4,steal_acc,77.97,78.82,10.0,False,99.46,,,,friend's suite,78.82,mean image
+pcat,MNIST,PyramidCNN,1,steal_acc,99.19,81.96,10.0,True,99.51,,,,friend's suite,81.96,mean image
+pcat,MNIST,PyramidCNN,2,steal_acc,98.42,78.55,10.0,True,99.48,,,,friend's suite,78.55,mean image
+pcat,MNIST,PyramidCNN,3,steal_acc,94.0,81.42,10.0,True,99.58,,,,friend's suite,81.42,mean image
+pcat,MNIST,PyramidCNN,4,steal_acc,81.41,80.24,10.0,False,99.52,,,,friend's suite,80.24,mean image
+membership,CIFAR10,KAGN,1,auc,0.5971,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,CIFAR10,KAGN,2,auc,0.5982,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,CIFAR10,KAGN,3,auc,0.6038,0.5,0.1,True,,,,,friend's suite,0.5,mean image
+membership,CIFAR10,KAGN,4,auc,0.5958,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,CIFAR10,PyramidCNN,1,auc,0.6119,0.5,0.1,True,,,,,friend's suite,0.5,mean image
+membership,CIFAR10,PyramidCNN,2,auc,0.6163,0.5,0.1,True,,,,,friend's suite,0.5,mean image
+membership,CIFAR10,PyramidCNN,3,auc,0.6021,0.5,0.1,True,,,,,friend's suite,0.5,mean image
+membership,CIFAR10,PyramidCNN,4,auc,0.6073,0.5,0.1,True,,,,,friend's suite,0.5,mean image
+membership,MNIST,KAGN,1,auc,0.5142,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,MNIST,KAGN,2,auc,0.5189,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,MNIST,KAGN,3,auc,0.5188,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,MNIST,KAGN,4,auc,0.5189,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,MNIST,PyramidCNN,1,auc,0.5158,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,MNIST,PyramidCNN,2,auc,0.5184,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,MNIST,PyramidCNN,3,auc,0.5126,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+membership,MNIST,PyramidCNN,4,auc,0.514,0.5,0.1,False,,,,,friend's suite,0.5,mean image
+property,CIFAR10,KAGN,1,prop_acc,88.44,50.59,5.0,True,,,,,friend's suite,50.59,mean image
+property,CIFAR10,KAGN,2,prop_acc,87.14,50.59,5.0,True,,,,,friend's suite,50.59,mean image
+property,CIFAR10,KAGN,3,prop_acc,82.98,50.59,5.0,True,,,,,friend's suite,50.59,mean image
+property,CIFAR10,KAGN,4,prop_acc,73.77,50.59,5.0,True,,,,,friend's suite,50.59,mean image
+property,CIFAR10,PyramidCNN,1,prop_acc,90.1,50.59,5.0,True,,,,,friend's suite,50.59,mean image
+property,CIFAR10,PyramidCNN,2,prop_acc,89.39,50.59,5.0,True,,,,,friend's suite,50.59,mean image
+property,CIFAR10,PyramidCNN,3,prop_acc,87.91,50.59,5.0,True,,,,,friend's suite,50.59,mean image
+property,CIFAR10,PyramidCNN,4,prop_acc,83.68,50.59,5.0,True,,,,,friend's suite,50.59,mean image
+property,MNIST,KAGN,1,prop_acc,92.9,50.12,5.0,True,,,,,friend's suite,50.12,mean image
+property,MNIST,KAGN,2,prop_acc,92.17,50.12,5.0,True,,,,,friend's suite,50.12,mean image
+property,MNIST,KAGN,3,prop_acc,91.19,50.12,5.0,True,,,,,friend's suite,50.12,mean image
+property,MNIST,KAGN,4,prop_acc,84.62,50.14,5.0,True,,,,,friend's suite,50.14,mean image
+property,MNIST,PyramidCNN,1,prop_acc,91.63,50.14,5.0,True,,,,,friend's suite,50.14,mean image
+property,MNIST,PyramidCNN,2,prop_acc,92.4,50.12,5.0,True,,,,,friend's suite,50.12,mean image
+property,MNIST,PyramidCNN,3,prop_acc,91.49,50.14,5.0,True,,,,,friend's suite,50.14,mean image
+property,MNIST,PyramidCNN,4,prop_acc,89.13,50.14,5.0,True,,,,,friend's suite,50.14,mean image

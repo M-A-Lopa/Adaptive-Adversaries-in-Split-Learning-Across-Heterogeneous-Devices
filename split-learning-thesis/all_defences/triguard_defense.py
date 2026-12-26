@@ -3,8 +3,8 @@ import copy
 import torch
 import torch.nn as nn
 
-from all_defences.splitfss_defense import FixedPoint, CryptoProvider
-from all_defences.r3elu_defense import sample_laplace
+from existing_defense.splitfss_defense import FixedPoint, CryptoProvider
+from existing_defense.r3elu_defense import sample_laplace
 
 COMPONENT_SOURCES = {
     'secret_sharing': 'SplitFSS (Make Split, not Hijack): additive secret sharing over the full ring, two non-colluding servers',

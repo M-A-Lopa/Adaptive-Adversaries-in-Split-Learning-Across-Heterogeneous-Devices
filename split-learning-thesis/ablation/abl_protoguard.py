@@ -1,6 +1,6 @@
 import torch
 
-from all_defences.protoguard_sl_defense import ProtoGuardSLDefense
+from existing_defense.protoguard_sl_defense import ProtoGuardSLDefense
 import abl_common as C
 
 

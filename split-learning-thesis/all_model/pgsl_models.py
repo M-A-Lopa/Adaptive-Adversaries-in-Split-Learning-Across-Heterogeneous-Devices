@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 from config import Config
-from all_defences.pgsl_defense import PGSLProximalRecoveryBlock, ConvolutionSumFusion
+from existing_defense.pgsl_defense import PGSLProximalRecoveryBlock, ConvolutionSumFusion
 from all_model.kagn_models import KAGNClientModel
 from all_model.pyramid_cnn import PyramidCNNClientModel
 from all_model.models import ClientModel

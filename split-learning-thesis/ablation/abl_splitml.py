@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from config import Config
-from all_defences.splitml_defense import SplitMLDefense
+from existing_defense.splitml_defense import SplitMLDefense
 from all_split_learning.splitml_federated_learning import (SplitMLTrainer, SplitMLClientModel,
                                                            build_splitml_clients)
 import abl_common as C
@@ -99,7 +99,7 @@ class SplitMLAblation:
         return ctx['cache'][key]
 
     def _backdoor(self, variant, ctx):
-        from defence_runner.run_splitml_evaluation import PoisonedLoader, backdoor_asr
+        from defence_runner.prev_defense_runner.run_splitml_evaluation import PoisonedLoader, backdoor_asr
         if variant == 'off':
             return C.atk_poison_client(None, ctx['train'], ctx['test'], ctx['device'], 'abl_splitml_off')
         cfg = self.backdoor_cfg[variant]

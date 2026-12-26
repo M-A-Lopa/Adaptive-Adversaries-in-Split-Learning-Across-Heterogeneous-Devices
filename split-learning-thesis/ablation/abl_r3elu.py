@@ -1,7 +1,7 @@
 import torch
 
 from config import Config
-from all_defences.r3elu_defense import R3eLUMechanism, clip_k, rr_probability, sample_laplace
+from existing_defense.r3elu_defense import R3eLUMechanism, clip_k, rr_probability, sample_laplace
 import abl_common as C
 
 
@@ -98,7 +98,7 @@ class R3eLUAblation:
     def run(self, variant, attack, ctx):
         dev = ctx['device']
         if attack == 'label_leakage':
-            from defence_runner.run_r3elu_evaluation import R3eLUProtectedServer
+            from defence_runner.prev_defense_runner.run_r3elu_evaluation import R3eLUProtectedServer
             cfg = self.variants[variant]
 
             def wrap(server, client):
@@ -118,7 +118,7 @@ class R3eLUAblation:
         return r
 
     def _fsha(self, variant, ctx):
-        from defence_runner.run_splitfss_evaluation import DefendedFSHAAttack
+        from defence_runner.prev_defense_runner.run_splitfss_evaluation import DefendedFSHAAttack
         dev = ctx['device']
         cfg = self.variants[variant]
         probe = C.build_client(dev)

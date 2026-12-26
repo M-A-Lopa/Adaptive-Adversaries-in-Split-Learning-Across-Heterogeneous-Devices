@@ -6,7 +6,16 @@ import torch.optim as optim
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 
+from torch.utils.data import DataLoader, Subset
+
 from config import Config
+
+SERVER_ALPHA = 0.5
+SERVER_POISON_FRACTION = 0.5
+SERVER_AUX_FRACTION = 0.1
+SERVER_TRIGGER_SIZE = 8
+SERVER_TRIGGER_TOP = 2
+SERVER_TRIGGER_SEED = 47
 
 def _get_norm_stats(dataset, device):
     if dataset == 'CIFAR10':
@@ -33,6 +42,26 @@ def apply_trigger_patch(images_raw01, patch_size=4, value=1.0):
     h, w = patched.shape[-2], patched.shape[-1]
     patched[:, :, h - patch_size:h, w - patch_size:w] = value
     return patched
+
+
+def make_server_trigger(channels, size=SERVER_TRIGGER_SIZE, seed=SERVER_TRIGGER_SEED):
+    g = torch.Generator().manual_seed(seed)
+    return torch.rand(channels, size, size, generator=g)
+
+
+def apply_server_trigger(images_raw01, pattern, top=SERVER_TRIGGER_TOP):
+    patched = images_raw01.clone()
+    size = pattern.shape[-1]
+    w = patched.shape[-1]
+    left = (w - size) // 2
+    patched[:, :, top:top + size, left:left + size] = pattern.to(patched.device)
+    return patched
+
+
+def _cycle(loader):
+    while True:
+        for batch in loader:
+            yield batch
 
 
 def extract_targets(base_dataset):
@@ -80,6 +109,9 @@ class BackdoorPoisonAttack:
         self.criterion = nn.CrossEntropyLoss()
 
         self.targets = extract_targets(base_dataset)
+        self.base_dataset = base_dataset
+        self.aux_loader = None
+        self.server_trigger = make_server_trigger(1 if dataset == 'MNIST' else 3) if mode == 'server' else None
 
         self.surrogate_client = None
         self.surrogate_optimizer = None
@@ -93,6 +125,8 @@ class BackdoorPoisonAttack:
             self.surrogate_optimizer = optim.Adam(self.surrogate_client.parameters(), lr=learning_rate)
 
         self.history = {'epoch': [], 'asr': [], 'cda': []}
+        if mode == 'server':
+            self.history['surrogate_asr'] = []
         self.best_asr = 0.0
 
         os.makedirs(Config.SAVE_DIR, exist_ok=True)
@@ -103,22 +137,24 @@ class BackdoorPoisonAttack:
         print("=" * 60)
         print(f"  Mode            : {mode}")
         ref = "Chen et al., arXiv 2017 [25]" if mode == 'client' \
-              else "Tajalli et al., IEEE SPW 2023 [23] (surrogate client)"
+              else "Tajalli, Ersoy and Picek, 2023 (surrogate-client server-side backdoor, arXiv 2302.09578)"
         print(f"  Reference       : {ref}")
         print(f"  Dataset         : {dataset}")
         print(f"  Target label    : {target_label}")
-        print(f"  Poison rate     : {poison_rate}")
-        print(f"  Trigger         : {patch_size}x{patch_size} patch, value={trigger_value} "
-              f"(BadNets-style, bottom-right corner)")
+        if mode == 'client':
+            print(f"  Poison rate     : {poison_rate}")
+            print(f"  Trigger         : {patch_size}x{patch_size} patch, value={trigger_value} "
+                  f"(BadNets-style, bottom-right corner)")
+        else:
+            print(f"  Surrogate data  : {SERVER_AUX_FRACTION:.0%} i.i.d. share of the training set, "
+                  f"{SERVER_POISON_FRACTION:.0%} of each surrogate batch poisoned")
+            print(f"  Combined loss   : alpha={SERVER_ALPHA} * L_innocent + (1 - alpha) * L_surrogate, every iteration")
+            print(f"  Trigger         : {SERVER_TRIGGER_SIZE}x{SERVER_TRIGGER_SIZE} random-valued square, upper middle (paper)")
         print(f"  Defense         : none during training (attacker trains undefended); "
               f"pass defense= to evaluate() to test one afterwards")
 
 
     def load_clean_init(self, checkpoint_path):
-        """Initialize client_model/server_model (and, in server mode, the
-        surrogate) from an existing clean vanilla-SL checkpoint, the same
-        'load-if-exists, else random init' convention used by pgsl_run.py /
-        ressfl_run.py. Returns True if a checkpoint was found and loaded."""
         if not os.path.exists(checkpoint_path):
             print(f"\n[!] No clean checkpoint found at: {checkpoint_path}")
             print("    Starting the attack from a random init instead.")
@@ -131,8 +167,6 @@ class BackdoorPoisonAttack:
             if self.surrogate_client is not None:
                 self.surrogate_client.load_state_dict(ckpt['client_state'])
         except RuntimeError:
-            # Clean checkpoints from main.py are not cut-aware; one trained at a
-            # different cut layer has different layers and cannot be loaded.
             print(f"\n[!] Clean checkpoint {checkpoint_path} was trained at a different "
                   f"cut layer (current cut = {Config.CUT_LAYER}).")
             print("    Starting the attack from a random init instead.")
@@ -143,18 +177,16 @@ class BackdoorPoisonAttack:
         return True
 
     def _cut_suffix(self):
-        # Vanilla has a fixed split, so its file name stays the same as before.
         if self.model_tag.lower().startswith('vanilla'):
             return ""
         return f"_cut{Config.CUT_LAYER}"
 
     def _checkpoint_path(self):
-        return (f"{Config.SAVE_DIR}/best_backdoor_{self.mode}_{self.model_tag}"
+        mode = 'server_tajalli' if self.mode == 'server' else self.mode
+        return (f"{Config.SAVE_DIR}/best_backdoor_{mode}_{self.model_tag}"
                 f"{self._cut_suffix()}_{self.dataset}.pth")
 
     def load_checkpoint(self):
-        """Load a previously-poisoned model, if one was already saved by this
-        attack. Returns True on success (skip re-training in that case)."""
         path = self._checkpoint_path()
         if not os.path.exists(path):
             return False
@@ -184,21 +216,26 @@ class BackdoorPoisonAttack:
         }, path)
 
 
-    def _poison_batch(self, images, labels):
+    def _trigger(self, raw):
+        if self.mode == 'server':
+            return apply_server_trigger(raw, self.server_trigger)
+        return apply_trigger_patch(raw, self.patch_size, self.trigger_value)
 
+    def _poison_batch(self, images, labels, rate=None):
+        rate = self.poison_rate if rate is None else rate
         labels = labels.clone()
         eligible = (labels != self.target_label).nonzero(as_tuple=True)[0]
         mask = torch.zeros(images.shape[0], dtype=torch.bool, device=images.device)
         if eligible.numel() == 0:
             return images, labels, mask
 
-        n_poison = max(1, int(self.poison_rate * images.shape[0]))
+        n_poison = max(1, int(rate * images.shape[0]))
         n_poison = min(n_poison, eligible.numel())
         perm = torch.randperm(eligible.numel(), device=images.device)[:n_poison]
         chosen = eligible[perm]
 
         raw = denormalize(images, self.dataset)
-        raw[chosen] = apply_trigger_patch(raw[chosen], self.patch_size, self.trigger_value)
+        raw[chosen] = self._trigger(raw[chosen])
         images = normalize(raw, self.dataset)
         labels[chosen] = self.target_label
         mask[chosen] = True
@@ -206,51 +243,42 @@ class BackdoorPoisonAttack:
         return images, labels, mask
 
     def _apply_trigger_eval(self, images):
-        raw = denormalize(images, self.dataset)
-        raw = apply_trigger_patch(raw, self.patch_size, self.trigger_value)
-        return normalize(raw, self.dataset)
+        return normalize(self._trigger(denormalize(images, self.dataset)), self.dataset)
 
 
     def pretrain_server_backdoor(self, auxiliary_loader, epochs=5):
+        batch_size = getattr(auxiliary_loader, 'batch_size', None) or Config.BATCH_SIZE
+        g = torch.Generator().manual_seed(SERVER_TRIGGER_SEED)
+        n = len(self.base_dataset)
+        idx = torch.randperm(n, generator=g)[:max(1, int(SERVER_AUX_FRACTION * n))].tolist()
+        self.aux_loader = DataLoader(Subset(self.base_dataset, idx), batch_size=batch_size, shuffle=True, drop_last=True)
+        print(f"\n  Phase 1 -- surrogate client set up with {len(idx)} training images "
+              f"(no separate pre-training: as in the paper, the surrogate is trained jointly in Phase 2; "
+              f"the loader and epochs={epochs} passed here are not used)")
 
-        print(f"\n  Phase 1 -- server pre-poisoning via surrogate client "
-              f"({epochs} epoch(s) on auxiliary data)...")
 
-        self.surrogate_client.train()
-        self.server_model.train()
+    def _server_step(self, inputs, labels, sur_inputs, sur_labels):
+        self.client_optimizer.zero_grad()
+        self.server_optimizer.zero_grad()
+        self.surrogate_optimizer.zero_grad()
 
-        for epoch in range(epochs):
-            running_loss, correct, total = 0.0, 0, 0
-            progress = tqdm(auxiliary_loader, desc=f"  Surrogate epoch [{epoch+1}/{epochs}]", leave=False)
+        smashed = self.client_model(inputs)
+        smashed_server = smashed.detach().requires_grad_(True)
+        outputs = self.server_model(smashed_server)
+        loss_innocent = self.criterion(outputs, labels)
 
-            for images, labels in progress:
-                images = images.to(self.device)
-                labels = labels.to(self.device)
+        sur_outputs = self.server_model(self.surrogate_client(sur_inputs))
+        loss_surrogate = self.criterion(sur_outputs, sur_labels)
 
-                images_p, labels_p, _ = self._poison_batch(images, labels)
+        loss = SERVER_ALPHA * loss_innocent + (1.0 - SERVER_ALPHA) * loss_surrogate
+        loss.backward()
+        self.server_optimizer.step()
+        self.surrogate_optimizer.step()
 
-                self.surrogate_optimizer.zero_grad()
-                self.server_optimizer.zero_grad()
+        smashed.backward(smashed_server.grad)
+        self.client_optimizer.step()
 
-                smashed = self.surrogate_client(images_p)
-                outputs = self.server_model(smashed)
-                loss = self.criterion(outputs, labels_p)
-                loss.backward()
-
-                self.surrogate_optimizer.step()
-                self.server_optimizer.step()
-
-                running_loss += loss.item()
-                total += labels_p.size(0)
-                correct += outputs.argmax(1).eq(labels_p).sum().item()
-                progress.set_postfix({'Loss': f'{loss.item():.4f}', 'Acc': f'{100.*correct/total:.1f}%'})
-
-            print(f"  Epoch {epoch+1:2d}/{epochs} | "
-                  f"Loss: {running_loss/len(auxiliary_loader):.4f} | "
-                  f"Surrogate Acc: {100.*correct/total:.2f}%")
-
-        print("  Server half is now pre-poisoned. Handing off to legitimate "
-              "split-learning training with the honest client...")
+        return loss_innocent.item(), outputs.detach()
 
 
     def _split_step(self, inputs, labels):
@@ -278,6 +306,12 @@ class BackdoorPoisonAttack:
 
         self.client_model.train()
         self.server_model.train()
+        sur_iter = None
+        if self.mode == 'server':
+            if self.aux_loader is None:
+                self.pretrain_server_backdoor(train_loader)
+            self.surrogate_client.train()
+            sur_iter = _cycle(self.aux_loader)
 
         for epoch in range(epochs):
             running_loss, correct, total = 0.0, 0, 0
@@ -289,8 +323,11 @@ class BackdoorPoisonAttack:
 
                 if self.mode == 'client':
                     images, labels, _ = self._poison_batch(images, labels)
-
-                loss_value, outputs = self._split_step(images, labels)
+                    loss_value, outputs = self._split_step(images, labels)
+                else:
+                    sx, sy = next(sur_iter)
+                    sx, sy, _ = self._poison_batch(sx.to(self.device), sy.to(self.device), rate=SERVER_POISON_FRACTION)
+                    loss_value, outputs = self._server_step(images, labels, sx, sy)
 
                 running_loss += loss_value
                 total += labels.size(0)
@@ -301,10 +338,15 @@ class BackdoorPoisonAttack:
             self.history['epoch'].append(epoch + 1)
             self.history['asr'].append(attack_success)
             self.history['cda'].append(clean_acc)
+            extra = ""
+            if self.mode == 'server':
+                sur_asr = self.evaluate_surrogate(test_loader)
+                self.history['surrogate_asr'].append(sur_asr)
+                extra = f" | Surrogate ASR: {sur_asr:.2f}%"
 
             print(f"  Epoch {epoch+1:2d}/{epochs} | "
                   f"Loss: {running_loss/len(train_loader):.4f} | "
-                  f"ASR: {attack_success:.2f}% | CDA: {clean_acc:.2f}%")
+                  f"ASR: {attack_success:.2f}% | CDA: {clean_acc:.2f}%{extra}")
 
             if attack_success >= self.best_asr:
                 self.best_asr = attack_success
@@ -350,6 +392,24 @@ class BackdoorPoisonAttack:
         success_rate = 100.0 * attack_success / attack_total if attack_total > 0 else 0.0
         return clean_accuracy, success_rate
 
+    def evaluate_surrogate(self, test_loader):
+        self.surrogate_client.eval()
+        self.server_model.eval()
+        hit, total = 0, 0
+        with torch.no_grad():
+            for images, labels in test_loader:
+                images = images.to(self.device)
+                labels = labels.to(self.device)
+                rows = labels != self.target_label
+                if rows.sum() == 0:
+                    continue
+                out = self.server_model(self.surrogate_client(self._apply_trigger_eval(images[rows])))
+                hit += int(out.argmax(1).eq(self.target_label).sum())
+                total += int(rows.sum())
+        self.surrogate_client.train()
+        self.server_model.train()
+        return 100.0 * hit / total if total > 0 else 0.0
+
     def summarise(self):
         clean_acc = self.history['cda'][-1] if self.history['cda'] else float('nan')
         asr = self.history['asr'][-1] if self.history['asr'] else float('nan')
@@ -361,6 +421,9 @@ class BackdoorPoisonAttack:
             'asr': asr,
             'cda': clean_acc,
         }
+        if self.mode == 'server':
+            summary['surrogate_asr'] = self.history['surrogate_asr'][-1] if self.history['surrogate_asr'] else float('nan')
+            summary['alpha'] = SERVER_ALPHA
 
         print("\n" + "=" * 60)
         print(f"   BACKDOOR POISONING RESULTS -- mode='{self.mode}' (no defense)")

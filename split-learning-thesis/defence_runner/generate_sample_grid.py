@@ -1,6 +1,9 @@
 # generate_sample_grid.py
 import os, sys
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+_r = os.path.dirname(os.path.abspath(__file__))
+while not os.path.exists(os.path.join(_r, 'config.py')) and os.path.dirname(_r) != _r:
+    _r = os.path.dirname(_r)
+sys.path.append(_r)
 
 import torch
 import matplotlib.pyplot as plt

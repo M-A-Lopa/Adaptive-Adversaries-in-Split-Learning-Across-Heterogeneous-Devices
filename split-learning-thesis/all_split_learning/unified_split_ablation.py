@@ -7,7 +7,7 @@ from config import Config
 
 class DefendedSplitLearningTrainer:
 
-    GPI_RESAMPLE_INTERVAL = 50   # Batches before resampling GPI mask
+    GPI_RESAMPLE_INTERVAL = 50  
 
     def __init__(self, client_model, server_model, train_loader, val_loader,
                  client_optimizer, server_optimizer, criterion, device,
@@ -100,9 +100,6 @@ class DefendedSplitLearningTrainer:
                 inputs, labels = inputs.to(self.device), labels.to(self.device)
 
                 z_sent = self.client_model(inputs)
-                # eval mode: _GradientDefenseFn is skipped (self.training=False
-                # inside DefendedServerModel), dropout also disabled — clean
-                # forward pass for accurate accuracy measurement.
                 outputs = self.server_model(z_sent)
                 loss = self.criterion(outputs, labels)
 

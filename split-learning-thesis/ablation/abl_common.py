@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def _find_root(start):
     d = start
     while True:
-        if os.path.exists(os.path.join(d, 'config.py')) and os.path.isdir(os.path.join(d, 'all_attacks')):
+        if os.path.exists(os.path.join(d, 'config.py')) and os.path.isdir(os.path.join(d, 'attack_runner')):
             return d
         parent = os.path.dirname(d)
         if parent == d:
@@ -230,14 +230,14 @@ def labelled(view):
 
 
 def atk_whitebox(client, view, test_loader, device):
-    from defence_runner.run_splitfss_evaluation import run_whitebox_vs_view
+    from defence_runner.prev_defense_runner.run_splitfss_evaluation import run_whitebox_vs_view
     s = run_whitebox_vs_view(client, labelled(view), Tapped(test_loader), device, Config.DATASET,
                              SETTINGS['max_images'], SETTINGS['wb_iters'])
     return {'ssim': float(s['mean_ssim']), 'psnr': float(s['mean_psnr'])}
 
 
 def atk_ae(client, view, train_loader, test_loader, device):
-    from defence_runner.run_splitfss_evaluation import DefendedClient
+    from defence_runner.prev_defense_runner.run_splitfss_evaluation import DefendedClient
     from all_attacks.ae_decoder_attack import run_ae_decoder_attack
     s, _, _ = run_ae_decoder_attack(DefendedClient(client, labelled(view)), Tapped(train_loader), Tapped(test_loader),
                                     device, Config.DATASET, ae_epochs=SETTINGS['ae_epochs'], label='ablation AE')
@@ -245,7 +245,7 @@ def atk_ae(client, view, train_loader, test_loader, device):
 
 
 def atk_fsha(view, train_loader, test_loader, tag):
-    from defence_runner.run_splitfss_evaluation import run_fsha_vs_view
+    from defence_runner.prev_defense_runner.run_splitfss_evaluation import run_fsha_vs_view
     s = run_fsha_vs_view(labelled(view), in_ch(), Tapped(train_loader), test_loader, tag=tag,
                          epochs=SETTINGS['fsha_epochs'], num_images=SETTINGS['max_images'],
                          client_builder=build_client)

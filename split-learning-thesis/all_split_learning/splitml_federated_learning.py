@@ -1,9 +1,3 @@
-"""
-SplitML training (Alg. 4) and consensus inference (Alg. 5) of Trivedi et al. 2026.
-Every round: each client trains its whole model M_k for one epoch on its private shard (paper Sec. 4.2),
-then the shared top layers are averaged under multi-key CKKS. No smashed data or gradient is ever sent
-to the server during training.
-"""
 import time
 import torch
 import torch.nn as nn
@@ -15,11 +9,7 @@ from config import Config
 from all_model.models import ClientModel
 from all_model.kagn_models import KAGNClientModel
 from all_model.pyramid_cnn import PyramidCNNClientModel
-from all_defences.splitml_defense import SplitMLFederation, SplitMLConsensus, low_confidence_mask
-
-
-# ============================================================================ SplitML client models
-# M_k = bottom_k(top(x)): shared top = your thesis client model, private bottoms differ per client.
+from existing_defense.splitml_defense import SplitMLFederation, SplitMLConsensus, low_confidence_mask
 
 
 def build_shared_top(in_channels):
@@ -31,7 +21,6 @@ def build_shared_top(in_channels):
 
 
 def build_private_bottom(variant, num_classes):
-    """variant 0 = your ServerModel head, 1 = deeper head, 2 = shallow head (no hidden layer, like paper Model-2/3)."""
     v = variant % 3
     if v == 0:
         return nn.Sequential(
@@ -62,7 +51,7 @@ def build_splitml_clients(num_clients, in_channels, num_classes, device):
     for k in range(num_clients):
         m = SplitMLClientModel(in_channels, num_classes, variant=k)
         with torch.no_grad():
-            m(torch.zeros(2, in_channels, img, img))          # materialise Lazy layers
+            m(torch.zeros(2, in_channels, img, img))
         clients.append(m.to(device))
     return clients
 
@@ -146,7 +135,6 @@ class SplitMLTrainer:
 
     @torch.no_grad()
     def evaluate_consensus(self, lam=0.10, max_batches=None):
-        """For every requester: accuracy of its own model vs TL / TP consensus on its low-confidence samples."""
         consensus = SplitMLConsensus()
         results = []
         for m in self.clients:

@@ -1,6 +1,6 @@
 import torch
 
-from all_defences.splitfss_defense import FixedPoint, CryptoProvider, rand_ring
+from existing_defense.splitfss_defense import FixedPoint, CryptoProvider, rand_ring
 import abl_common as C
 
 

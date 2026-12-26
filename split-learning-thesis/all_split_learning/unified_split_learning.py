@@ -7,9 +7,9 @@ from config import Config
 
 class DefendedSplitLearningTrainer:
 
-    DECORR_WEIGHT = 0.05   # λ for EAD-Norm decorrelation auxiliary loss
-    DCOR_WEIGHT = 0.02     # λ for Distance Correlation penalty (FSHA defense)
-    GPI_RESAMPLE_INTERVAL = 50   # Batches before resampling GPI mask
+    DECORR_WEIGHT = 0.05   
+    DCOR_WEIGHT = 0.02     
+    GPI_RESAMPLE_INTERVAL = 50   
 
     def __init__(self, client_model, server_model, train_loader, val_loader,
                  client_optimizer, server_optimizer, criterion, device,
@@ -97,9 +97,6 @@ class DefendedSplitLearningTrainer:
                 inputs, labels = inputs.to(self.device), labels.to(self.device)
 
                 z_sent = self.client_model(inputs)
-                # eval mode: _GradientDefenseFn is skipped (self.training=False
-                # inside DefendedServerModel), dropout also disabled — clean
-                # forward pass for accurate accuracy measurement.
                 outputs = self.server_model(z_sent)
                 loss = self.criterion(outputs, labels)
 

@@ -6,7 +6,7 @@ from tqdm import tqdm
 import pandas as pd
 import gc
 from config import Config
-from all_defences.pgsl_defense import PGSLDefenseModules, AdaptiveWeightedDecisionFusion
+from existing_defense.pgsl_defense import PGSLDefenseModules, AdaptiveWeightedDecisionFusion
 
 
 def _get_norm_stats(dataset, device):

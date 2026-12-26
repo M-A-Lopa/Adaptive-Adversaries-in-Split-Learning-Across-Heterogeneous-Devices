@@ -1,10 +1,3 @@
-"""
-Private vanilla SL training of Khan et al. (Alg. 1 client / Alg. 2 servers), following the official
-procedure.py: MSE loss on one-hot targets, SGD + momentum on both sides, retry a batch when the revealed
-loss exceeds 15 (fixed-point truncation failure guard).
-Paper hyper-parameters (Sec. 8.2): E=10, lr=0.002, momentum=0.9, batch=128, last incomplete batch dropped.
-The secret-shared server runs on CPU (int64 matmul is not supported on CUDA; the paper also used CPU).
-"""
 import math
 import time
 import torch
@@ -13,7 +6,7 @@ import pandas as pd
 from tqdm import tqdm
 
 from config import Config
-from all_defences.splitfss_defense import SplitFSSServer
+from existing_defense.splitfss_defense import SplitFSSServer
 
 
 class SplitFSSTrainer:
@@ -44,7 +37,7 @@ class SplitFSSTrainer:
             self.retries += 1
             print(f"  ⚠️ loss:{loss:.3e} RETRY ({attempt+1}/{self.MAX_RETRIES})")
         dx = self.server.backward_and_step(dout)
-        grad_client = self.server.reveal(dx).reshape(smashed.shape).to(self.device)   # client adds both shares
+        grad_client = self.server.reveal(dx).reshape(smashed.shape).to(self.device)
         return loss, self.server.reveal(out), grad_client
 
     def _train_one_epoch(self, epoch):

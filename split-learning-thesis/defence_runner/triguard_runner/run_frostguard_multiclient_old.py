@@ -1,0 +1,1281 @@
+"""
+FrostGuard-SL (provisional name): four parts on together, in one multi-client run (default 5 clients).
+
+Always on : frozen pretrained client, secret-shared smashed data, secret-shared server weights, private top layers
+            (4, 4, 3, 2 private server-side layers at cuts 1-4, so one server layer is always shared)
+Off       : SafeSplit and Februus (can be switched on with --safesplit on and --februus); SELENA is not included
+
+For every dataset / model / cut layer:
+  1. train the undefended and the defended multi-client model once, save both, report clean accuracy per client
+  2. run each attack on the undefended system; that value decides whether the attack "works" with these clients
+  3. run it on the defended system only where it worked, and judge it with util/threshold_rule.py
+
+White-box, AE decoder and property inference attack the saved model from step 1. FSHA, FORA v2, label leakage,
+similarity, PCAT and the two backdoors change or watch training, so each trains its own system with the same parts,
+clients and layer split. The victim is client 0, or one client per cut layer with --client-cuts; its server turn is
+followed by the other clients' turns and the same aggregation as in step 1. FSHA has no aggregation:
+the malicious server drops the real task and hijacks the victim only.
+
+Existing files are never changed. Each config writes only to its own folder, so different configs can run in parallel.
+One config can also be shared by terminals that are given different --attacks; the saved model is only trained by the
+terminal that has white-box, AE decoder or property inference in its list.
+Finished steps are skipped when the same command is started again (--redo runs them again).
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _find_root(start):
+    current = start
+    while not os.path.exists(os.path.join(current, 'config.py')):
+        parent = os.path.dirname(current)
+        if parent == current:
+            raise SystemExit("config.py not found: put this file in defence_runner\\triguard_runner")
+        current = parent
+    return current
+
+
+ROOT = _find_root(HERE)
+os.chdir(ROOT)
+for _p in (ROOT, HERE, os.path.join(ROOT, 'defence_runner', 'new_defense_runner'), os.path.join(ROOT, 'ablation')):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import argparse
+import contextlib
+import copy
+import glob
+import json
+import time
+import traceback
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+
+import comp_common as CC
+import comp_smashed as SM
+import comp_backdoor as BD
+import comp_pcat_mia as PM
+import comp_fora_v2 as CF
+from comp_common import Config, E
+from all_attacks.fora_attack_v2 import FORAOfficialV2, FORA_AUX_SIZE
+from all_defences.triguard_defense import ShareView, GradientNoiseServer, fedavg
+from all_defences.triguard_frozen_adapter import freeze_in_place, frozen_encoder_path
+from util.split_env import load_raw_datasets, get_targets
+
+NAME = 'FrostGuard-SL'
+OUT_NAME = 'frostguard_multiclient'
+ORIG_RESULTS, ORIG_SAVE = Config.RESULTS_DIR, Config.SAVE_DIR
+PRIVATE_TOP_TABLE = {'KAGN': {1: 3, 2: 3, 3: 3, 4: 2}, 'PyramidCNN': {1: 4, 2: 4, 3: 3, 4: 3}}
+ATTACKS = ['whitebox', 'ae_decoder', 'property', 'fsha', 'fora', 'label_leakage', 'similarity_label',
+           'poison_client', 'poison_server', 'pcat']
+SAVED_MODEL_ATTACKS = ('whitebox', 'ae_decoder', 'property')
+MODES = ('undefended', 'defended')
+MIN_SHARD = 500
+
+
+# --------------------------------------------------------------------------- small helpers
+def save_json(path, obj):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, 'w') as f:
+        json.dump(obj, f, indent=2, default=lambda o: o.item() if hasattr(o, 'item') else str(o))
+    _replace(tmp, path)
+
+
+def save_torch(path, obj):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    torch.save(obj, tmp)
+    _replace(tmp, path)
+
+
+def _replace(tmp, path):
+    for attempt in range(30):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(2)
+    raise PermissionError(f"could not write {path}; is it open in another program?")
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+class Tee:
+
+    def __init__(self, path):
+        self.file, self.out = open(path, 'a', encoding='utf-8', errors='replace'), sys.stdout
+
+    def write(self, s):
+        self.out.write(s)
+        self.file.write(s)
+
+    def flush(self):
+        self.out.flush()
+        self.file.flush()
+
+    def close(self):
+        self.file.close()
+
+
+class MultiOpt:
+
+    def __init__(self, opts):
+        self.opts = list(opts)
+
+    def zero_grad(self):
+        for o in self.opts:
+            o.zero_grad()
+
+    def step(self):
+        for o in self.opts:
+            o.step()
+
+
+class Chain(nn.Module):
+    """The server layers one client's data goes through, as one module (parameters stay shared with the system)."""
+
+    def __init__(self, units):
+        super().__init__()
+        self.units = nn.ModuleList(units)
+
+    def forward(self, z):
+        for u in self.units:
+            z = u(z)
+        return z
+
+
+class TensorLoader:
+    """In-memory loader for images without random augmentation: same images as the DataLoader, much faster."""
+
+    def __init__(self, ds, shuffle, drop_last, batch_size=None):
+        self.ds, self.shuffle, self.drop_last = ds, shuffle, drop_last
+        self.bs = batch_size or Config.BATCH_SIZE
+        self.dataset = ds
+        self.x = torch.stack([ds[i][0] for i in range(len(ds))])
+        self.y = torch.as_tensor(get_targets(ds), dtype=torch.long)
+
+    def __len__(self):
+        return len(self.y) // self.bs if self.drop_last else -(-len(self.y) // self.bs)
+
+    def __iter__(self):
+        n = len(self.y)
+        order = torch.randperm(n) if self.shuffle else torch.arange(n)
+        for b in range(len(self)):
+            idx = order[b * self.bs:(b + 1) * self.bs]
+            yield self.x[idx], self.y[idx]
+
+
+class SyncLoader:
+    """Victim's loader. When the victim's turn ends, the other clients take theirs and the round is aggregated."""
+
+    def __init__(self, loader, system, victim):
+        self.loader, self.system, self.victim, self.pending = loader, system, victim, False
+        self.dataset = getattr(loader, 'dataset', None)
+        self.batch_size = getattr(loader, 'batch_size', Config.BATCH_SIZE)
+
+    def __len__(self):
+        return len(self.loader)
+
+    def finish(self):
+        if self.pending:
+            self.pending = False
+            self.system.finish_round(skip=self.victim)
+
+    def __iter__(self):
+        self.finish()
+        n = len(self.loader)
+        for i, b in enumerate(self.loader):
+            self.pending = i + 1 == n
+            yield b
+        self.finish()
+
+
+def shard_dataset(ds, idx):
+    """A real dataset object (data, targets, transform) holding only these records."""
+    out = copy.copy(ds)
+    idx = np.asarray(idx, dtype=np.int64)
+    out.data = ds.data[torch.as_tensor(idx)] if torch.is_tensor(ds.data) else ds.data[idx]
+    t = get_targets(ds)[idx]
+    out.targets = torch.as_tensor(t) if torch.is_tensor(ds.targets) else [int(v) for v in t]
+    return out
+
+
+def split_indices(targets, K, args):
+    """IID: same split rule as comp_backdoor.shard_loaders. Non-IID: Dirichlet(alpha) over classes."""
+    targets = np.asarray(targets)
+    if args.split == 'iid':
+        return [np.asarray(p) for p in np.array_split(np.random.RandomState(args.seed).permutation(len(targets)), K)]
+    rng = np.random.RandomState(args.seed)
+    for _ in range(1000):
+        parts = [[] for _ in range(K)]
+        for c in np.unique(targets):
+            idx = rng.permutation(np.where(targets == c)[0])
+            cuts = (np.cumsum(rng.dirichlet([args.alpha] * K)) * len(idx)).astype(int)[:-1]
+            for k, part in enumerate(np.split(idx, cuts)):
+                parts[k].extend(part.tolist())
+        if min(len(p) for p in parts) >= min(MIN_SHARD, len(targets) // (4 * K)):
+            return [rng.permutation(p) for p in parts]
+    raise RuntimeError("no Dirichlet split with enough images per client; raise --alpha")
+
+
+def train_loader(ds, plain=False):
+    """Shuffled training loader. A last batch with one image is dropped because BatchNorm cannot use it."""
+    drop = len(ds) % Config.BATCH_SIZE == 1
+    return TensorLoader(ds, True, drop) if plain else E.make_loader(ds, True, drop_last=drop)
+
+
+def server_names(cut):
+    return [f"conv block {i}" for i in range(cut + 1, 6)] + ['fc hidden', 'fc out']
+
+
+@contextlib.contextmanager
+def config_cut(cut):
+    old, Config.CUT_LAYER = Config.CUT_LAYER, cut
+    try:
+        yield
+    finally:
+        Config.CUT_LAYER = old
+
+
+# --------------------------------------------------------------------------- the multi-client system
+class System:
+    """
+    undefended: each client part trains, one server backbone is updated by the clients in turn, client parts and the
+                last layer are averaged every round (same as TriGuardTrainer with share_mode='plain')
+    defended  : frozen pretrained client, every client has its own copy of the server layers, the lower ones are
+                averaged every round (SafeSplit-filtered if on), the private top ones never (same as BD.MultiTrainer)
+    """
+
+    def __init__(self, ctx, defended, loaders, num_classes=None, lr=None, binary=False):
+        self.ctx, self.defended, self.loaders = ctx, defended, loaders
+        self.device, self.K, self.cuts = ctx['device'], len(loaders), ctx['cuts']
+        self.averaging = not defended and ctx['args'].undefended_training == 'averaging'
+        self.binary = binary
+        num_classes = num_classes or Config.NUM_CLASSES
+        lr = lr or Config.LEARNING_RATE
+        self.log = []
+
+        low = min(self.cuts)
+        with config_cut(low):
+            client, server = E.build_split(ctx, num_classes)
+            units, names = BD.server_units(server)
+        units = dict(zip(names, units))
+        if defended and ctx['args'].server_init == 'public':
+            for name, state in ctx['public_blocks'].items():
+                if name in units:
+                    units[name].load_state_dict(state)
+        by_cut = {low: client}
+        for c in sorted(set(self.cuts)):
+            if c != low:
+                with config_cut(c):
+                    by_cut[c] = E.build_client(ctx['in_ch']).to(self.device)
+        self.names = [server_names(c) for c in self.cuts]
+
+        if defended:
+            frozen = {}
+            for c, m in by_cut.items():
+                frozen[c] = freeze_in_place(m, ctx['encoders'][c])
+            self.clients = [frozen[c] for c in self.cuts]
+            self.units = [{n: copy.deepcopy(units[n]) for n in self.names[k]} for k in range(self.K)]
+            private = [ctx['private_top'][k] for k in range(self.K)]
+            self.shared = [self.names[k][:len(self.names[k]) - private[k]] for k in range(self.K)]
+            self.opts = [torch.optim.Adam([p for u in self.units[k].values() for p in u.parameters()], lr=lr)
+                         for k in range(self.K)]
+            self.client_opts = [MultiOpt([]) for _ in range(self.K)]
+            self.turn_opts = [MultiOpt([o]) for o in self.opts]
+        elif self.averaging:
+            self.clients = [copy.deepcopy(by_cut[c]) for c in self.cuts]
+            self.units = [{n: copy.deepcopy(units[n]) for n in self.names[k]} for k in range(self.K)]
+            self.shared = self.names
+            self.client_opts = [torch.optim.Adam(c.parameters(), lr=lr) for c in self.clients]
+            servers = [torch.optim.Adam([p for u in d.values() for p in u.parameters()], lr=lr) for d in self.units]
+            self.opts = servers + self.client_opts
+            self.turn_opts = [MultiOpt([o]) for o in servers]
+        else:
+            self.clients = [copy.deepcopy(by_cut[c]) for c in self.cuts]
+            head = [copy.deepcopy(units['fc out']) for _ in range(self.K)]
+            self.units = [{n: (head[k] if n == 'fc out' else units[n]) for n in self.names[k]} for k in range(self.K)]
+            self.shared = [self.names[k][:-1] for k in range(self.K)]
+            backbone = torch.optim.Adam([p for n in names[:-1] for p in units[n].parameters()], lr=lr)
+            self.client_opts = [torch.optim.Adam(c.parameters(), lr=lr) for c in self.clients]
+            heads = [torch.optim.Adam(h.parameters(), lr=lr) for h in head]
+            self.opts = [backbone] + self.client_opts + heads
+            self.turn_opts = [MultiOpt([backbone, h]) for h in heads]
+        self.servers = [Chain(list(u.values())) for u in self.units]
+        self._snapshot()
+
+    def _snapshot(self):
+        if self.defended:
+            self.start = {}
+            for k in range(self.K):
+                for n in self.shared[k]:
+                    self.start.setdefault(n, copy.deepcopy(self.units[k][n]))
+
+    def loss(self, out, y):
+        if self.binary:
+            return nn.functional.binary_cross_entropy_with_logits(out.squeeze(1), y.float())
+        return nn.functional.cross_entropy(out, y)
+
+    def set_train(self, k):
+        self.servers[k].train()
+        self.clients[k].train()
+
+    def step(self, k, x, y):
+        self.turn_opts[k].zero_grad()
+        self.client_opts[k].zero_grad()
+        if self.defended:
+            with torch.no_grad():
+                z = self.clients[k](x)
+            loss = self.loss(self.servers[k](z), y)
+            loss.backward()
+        else:
+            z = self.clients[k](x)
+            leaf = z.detach().requires_grad_(True)
+            loss = self.loss(self.servers[k](leaf), y)
+            loss.backward()
+            z.backward(leaf.grad)
+        self.turn_opts[k].step()
+        self.client_opts[k].step()
+
+    def turn(self, k, poison_fn=None):
+        if self.loaders[k] is None:
+            return
+        self.set_train(k)
+        for b in self.loaders[k]:
+            x, y = b[0].to(self.device), b[1].to(self.device)
+            if poison_fn is not None:
+                x, y = poison_fn(x, y)[:2]
+            self.step(k, x, y)
+
+    def train_round(self, poison_fn=None, malicious=None):
+        for k in range(self.K):
+            self.turn(k, poison_fn if k == malicious else None)
+        self.aggregate()
+
+    def finish_round(self, skip):
+        for k in range(self.K):
+            if k != skip:
+                self.turn(k)
+        self.aggregate()
+
+    def aggregate(self):
+        if not self.defended:
+            for c in set(self.cuts):
+                fedavg([self.clients[k] for k in range(self.K) if self.cuts[k] == c])
+            for n in set().union(*self.names) if self.averaging else ('fc out',):
+                fedavg([d[n] for d in self.units if n in d])
+            return
+        accepted = [k for k in range(self.K) if self.loaders[k] is not None]
+        common = [n for n in self.shared[0] if all(n in s for s in self.shared)]
+        if self.ctx['safesplit'] and common and len(accepted) > 2:
+            before = BD.weight_tensors([self.start[n] for n in common])
+            window = [BD.safesplit_vectors(before, BD.weight_tensors([self.units[k][n] for n in common]))
+                      for k in accepted]
+            benign = BD.safesplit_benign(window)
+            accepted = sorted(accepted[i] for i in benign) if benign else accepted
+            self.log.append(accepted)
+        for n in self.start:
+            group = [self.units[k][n] for k in accepted if n in self.shared[k]]
+            if not group:
+                continue
+            fedavg(group)
+            state = group[0].state_dict()
+            for k in range(self.K):
+                if n in self.shared[k] and k not in accepted:
+                    self.units[k][n].load_state_dict(state)
+        self._snapshot()
+
+    def evaluate(self, k, trigger_fn=None, target=None, februus=None):
+        self.servers[k].eval()
+        self.clients[k].eval()
+        pur = BD.Februus(februus, self.clients[k], self.servers[k], 'client_only', self.ctx['img']) if februus else None
+        r = BD.evaluate_fn(lambda x: self.servers[k](self.clients[k](x)), self.ctx['test_loader'], self.device,
+                           trigger_fn, target, purifier=pur)
+        self.set_train(k)
+        return r
+
+    def state(self):
+        return {'clients': [c.state_dict() for c in self.clients],
+                'units': [{n: u.state_dict() for n, u in d.items()} for d in self.units],
+                'opts': [o.state_dict() for o in self.opts], 'log': self.log}
+
+    def load(self, st):
+        for c, s in zip(self.clients, st['clients']):
+            c.load_state_dict(s)
+        for d, s in zip(self.units, st['units']):
+            for n, u in d.items():
+                u.load_state_dict(s[n])
+        for o, s in zip(self.opts, st['opts']):
+            o.load_state_dict(s)
+        self.log = list(st['log'])
+        self._snapshot()
+
+
+# --------------------------------------------------------------------------- settings and context
+def settings(args, scale=None):
+    """scale=None: the thesis settings. scale=n: n small units per step, used by --timing."""
+    S = dict(E.SETTINGS_QUICK if args.quick else E.SETTINGS_FULL)
+    S['quick'] = bool(args.quick)
+    S['bd_rate'] = args.poison_rate
+    S['rounds'] = 1 if args.quick else args.rounds
+    S['pcat_epochs'] = 1 if args.quick else args.rounds
+    S['fsha_iters'] = 3 if args.quick else int(float(E.baseline('fsha')['fsha_iters']))
+    S['fora_iters'] = 13 if args.quick else args.fora_iterations
+    if scale is not None:
+        S.update(rounds=scale, pcat_epochs=scale, pcat_vanilla=100 * scale, wb_iters=20 * scale, ae_epochs=scale,
+                 prop_epochs=scale, leak_epochs=scale, bd_epochs=scale,
+                 fsha_iters=timing_iters(args, 'fsha') * scale, fora_iters=timing_iters(args, 'fora') * scale)
+    return S
+
+
+def timing_iters(args, attack):
+    return {'fsha': 1, 'fora': 2}[attack] if args.quick else {'fsha': 100, 'fora': 150}[attack]
+
+
+def timing_units(args, S, name):
+    """How many of the small timing units a full step has."""
+    return {'train': S['rounds'], 'whitebox': S['wb_iters'] / 20, 'ae_decoder': S['ae_epochs'],
+            'property': S['prop_epochs'], 'fsha': S['fsha_iters'] / timing_iters(args, 'fsha'),
+            'fora': S['fora_iters'] / timing_iters(args, 'fora'),
+            'label_leakage': S['leak_epochs'], 'similarity_label': 1, 'poison_client': S['bd_epochs'],
+            'poison_server': S['bd_epochs'], 'pcat': max(S['pcat_epochs'], S['pcat_vanilla'] / 100)}[name]
+
+
+def private_top(args, model, cut):
+    total = len(server_names(cut))
+    if args.private_top == 'table':
+        want = PRIVATE_TOP_TABLE[model][cut]
+    else:
+        values = [int(v) for v in args.private_top.split(',')]
+        want = values[cut - 1] if len(values) == 4 else values[0]
+    return max(0, min(want, total - args.min_shared))
+
+
+def encoder_source(args, cut):
+    """Heterogeneous clients are all sliced from the cut 4 encoder, so blocks they share get matching inputs."""
+    return 4 if args.client_cuts and args.encoder == 'auto' else cut
+
+
+def load_encoder(source, dev, cut=None):
+    with config_cut(source):
+        path = frozen_encoder_path()
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"pretrained client not found: {path}")
+    state = torch.load(path, map_location=dev)
+    return {k: t for k, t in state.items() if cut is None or int(k.split('.')[1]) < cut}
+
+
+def make_ctx(args, raw, dataset, model, cut):
+    CC.set_config(dataset, model, cut)
+    Config.RESULTS_DIR, Config.SAVE_DIR = ORIG_RESULTS, ORIG_SAVE
+    dev = CC.device()
+    in_ch, img = (1, 28) if dataset == 'MNIST' else (3, 32)
+    cuts = args.client_cuts or [cut] * args.clients
+    ctx = {'args': args, 'S': settings(args), 'device': dev, 'in_ch': in_ch, 'img': img, 'raw': raw, 'cuts': cuts,
+           'train_ds': raw['train_aug'], 'test_ds': raw['test_plain'], 'safesplit': args.safesplit == 'on',
+           'private_top': [private_top(args, model, c) for c in cuts], 'share': ShareView('full_ring')}
+    if args.quick:
+        rng = np.random.RandomState(0)
+        for key in ('train_ds', 'test_ds'):
+            ctx[key] = shard_dataset(ctx[key], rng.permutation(len(ctx[key]))[:args.quick_images])
+        ctx['raw'] = {'train_aug': ctx['train_ds'], 'test_plain': ctx['test_ds'],
+                      'train_plain': shard_dataset(raw['train_plain'],
+                                                   np.random.RandomState(0).permutation(len(raw['train_plain']))[:args.quick_images])}
+    ctx['train_loader'] = E.make_loader(ctx['train_ds'], True)
+    ctx['test_loader'] = E.make_loader(ctx['test_ds'], False)
+    ctx['parts'] = split_indices(get_targets(ctx['train_ds']), args.clients, args)
+    ctx['shards'] = [shard_dataset(ctx['train_ds'], p) for p in ctx['parts']]
+    ctx['encoders'] = {}
+    for c in sorted(set(cuts)):
+        ctx['encoders'][c] = load_encoder(encoder_source(args, c), dev, c)
+    if args.server_init == 'public':
+        full = load_encoder(4, dev)
+        ctx['public_blocks'] = {f"conv block {i + 1}": {k.split('.', 2)[2]: t for k, t in full.items()
+                                                        if k.startswith(f"client_layers.{i}.")} for i in range(4)}
+    probe = E.build_client(in_ch).to(dev).eval()
+    with torch.no_grad():
+        ctx['n_features'] = int(probe(torch.zeros(2, in_ch, img, img, device=dev))[0].numel())
+    ctx['februus'], ctx['victim_id'] = None, 0
+    return ctx
+
+
+def variant(args):
+    top = args.private_top.replace(',', '-')
+    s = f"top{top}" + (f"_minshared{args.min_shared}" if args.min_shared else '')
+    s += f"_safesplit-{args.safesplit}" + ('_februus' if args.februus else '')
+    if args.client_cuts and args.encoder != 'auto':
+        s += '_own-encoders'
+    return s + ('_public-server-init' if args.server_init == 'public' else '')
+
+
+def experiment(args):
+    s = f"{args.clients}clients_{args.split}" + (f"{args.alpha:g}" if args.split == 'noniid' else '')
+    if args.client_cuts:
+        s += '_cuts' + '-'.join(map(str, args.client_cuts))
+    if args.rounds != 50:
+        s += f"_{args.rounds}rounds"
+    return s + ('_quick' if args.quick else '')
+
+
+def out_dir(args, mode, dataset, model, cut):
+    base = os.path.join(ROOT, ORIG_RESULTS, OUT_NAME, experiment(args), f"seed{args.seed}")
+    if mode == 'undefended' and args.undefended_training == 'averaging':
+        mode = 'undefended_averaging'
+    return os.path.join(base, variant(args) if mode == 'defended' else mode,
+                        dataset, model, 'heterogeneous' if args.client_cuts else f"cut{cut}")
+
+
+# --------------------------------------------------------------------------- views the attacker gets
+def attacker_view(ctx, defended):
+    return ctx['share'].server_view if defended else (lambda z: z)
+
+
+class Purified(nn.Module):
+    """Client with Februus in front of it (only when --februus)."""
+
+    def __init__(self, ctx, client):
+        super().__init__()
+        self.client = client
+        self.pur = BD.Februus(ctx['februus'], client, None, 'client_only', ctx['img'])
+
+    def forward(self, x):
+        return self.client(self.pur(x))
+
+
+def inference_client(ctx, client, defended):
+    return Purified(ctx, client) if defended and ctx['februus'] is not None else client
+
+
+def no_gradient(server):
+    return GradientNoiseServer(server, CC.ZeroGrad())
+
+
+class Shim(E.DefenceAdapter):
+    """What E.run_property needs from an adapter."""
+
+    def __init__(self, ctx, defended, tag):
+        self._view, self._tag = attacker_view(ctx, defended), tag
+
+    def view(self, z):
+        return self._view(z)
+
+    def wrap_server(self, server):
+        return server
+
+    def tag(self):
+        return self._tag
+
+
+# --------------------------------------------------------------------------- attacks
+def atk_whitebox(ctx, defended, system):
+    v = ctx['victim_id']
+    S, dev, ds = ctx['S'], ctx['device'], Config.DATASET
+    client, view = system.clients[v], attacker_view(ctx, defended)
+    client.eval()
+    sender = inference_client(ctx, client, defended)
+    atk = E.WhiteBoxInversionAttack(client_model=client, dataset=ds, iterations=S['wb_iters'], lr=S['wb_lr'])
+    ssim, psnr, keep_o, keep_r, seen = [], [], [], [], 0
+    for x, _ in ctx['test_loader']:
+        if seen >= S['wb_images']:
+            break
+        x = x[:S['wb_images'] - seen].to(dev)
+        with torch.no_grad():
+            z = view(sender(x))
+        rec, orig = atk.reconstruct(z, x.shape), E.denorm(x, ds)
+        for i in range(x.shape[0]):
+            ssim.append(float(E.FS.compute_ssim(orig[i:i + 1], rec[i:i + 1])))
+            psnr.append(float(E.FS.compute_psnr(orig[i], rec[i])))
+        keep_o.append(orig.cpu())
+        keep_r.append(rec.detach().cpu())
+        seen += x.shape[0]
+    E.save_grid(torch.cat(keep_o), torch.cat(keep_r), 'whitebox', 'recon')
+    return {'value': float(np.mean(ssim)), 'psnr': float(np.mean(psnr))}
+
+
+def atk_ae(ctx, defended, system):
+    v = ctx['victim_id']
+    client = inference_client(ctx, system.clients[v], defended)
+    m, p = E.run_ae(ctx, client, attacker_view(ctx, defended), 'recon')
+    return {'value': m, 'psnr': p}
+
+
+def atk_property(ctx, defended, system):
+    v = ctx['victim_id']
+    c = dict(ctx, victim=(system.clients[v], system.servers[v]))
+    c['raw'] = {'train_plain': shard_dataset(ctx['raw']['train_plain'], ctx['parts'][v]),
+                'test_plain': ctx['raw']['test_plain'], 'train_aug': ctx['shards'][v]}
+    m, acc, note = E.run_property(c, Shim(ctx, defended, 'frostguard' if defended else 'undefended'))
+    return {'value': m, 'accuracy': acc, 'note': note + ' | evaluated on the victim client\'s own training images'}
+
+
+def atk_fsha(ctx, defended, _):
+    v = ctx['victim_id']
+    S, dev, in_ch = ctx['S'], ctx['device'], ctx['in_ch']
+    clone = str(E.baseline('fsha')['fsha_pilot']).strip() == 'clone'
+    E.FS.PILOT_MODE = 'clone' if clone else 'paper'
+    Config.FSHA_ITERATIONS = S['fsha_iters']
+    client = E.build_client(in_ch).to(dev)
+    if defended:
+        client = freeze_in_place(client, ctx['encoders'][Config.CUT_LAYER])
+    atk = E.FS.FSHAAttack(client_model=client, in_channels=in_ch, dataset=Config.DATASET,
+                          pilot_builder=(lambda: E.build_client(in_ch).to(dev)) if clone else None,
+                          view_fn=attacker_view(ctx, defended), tag='recon')
+    atk.hijack(E.make_loader(ctx['shards'][v], True, drop_last=True),
+               E.make_loader(ctx['test_ds'], True, drop_last=True), iterations=S['fsha_iters'])
+    s = atk.reconstruct(E.make_loader(ctx['shards'][v], False), num_images=S['fsha_eval_images'], tag='recon')
+    return {'value': s['ssim'], 'psnr': s['psnr'],
+            'note': f"FSHA v1, pilot {'clone' if clone else 'paper'}, {S['fsha_iters']} iterations, victim's own images"}
+
+
+def atk_fora(ctx, defended, _):
+    v = ctx['victim_id']
+    S, in_ch, img = ctx['S'], ctx['in_ch'], ctx['img']
+    plain = [shard_dataset(ctx['raw']['train_plain'], p) for p in ctx['parts']]
+    loaders = [train_loader(d, plain=True) for d in plain]
+    system = System(ctx, defended, loaders)
+    kw = dict(dataset=Config.DATASET, tag='recon')
+    if defended:
+        atk = CF.DefendedFORAV2(system.clients[v], system.servers[v], in_ch, img, frozen=True, shares=True, **kw)
+        atk.share = ctx['share']
+    else:
+        atk = FORAOfficialV2(system.clients[v], system.servers[v], in_ch, img, **kw)
+    aux = shard_dataset(ctx['test_ds'], np.arange(min(FORA_AUX_SIZE, len(ctx['test_ds']))))
+    victim = SyncLoader(TensorLoader(plain[v], True, True), system, v)
+    CC.set_seed(ctx['args'].seed + 52)
+    atk.run(victim, TensorLoader(aux, True, True), S['fora_iters'])
+    victim.finish()
+    s = atk.reconstruct(TensorLoader(plain[v], False, False), num_images=S['fora_eval_images'], tag='recon')
+    pd.DataFrame(atk.history).to_csv(os.path.join(Config.RESULTS_DIR, 'history_fora_v2.csv'), index=False)
+    acc = float(np.mean([system.evaluate(k)[0] for k in range(system.K)]))
+    return {'value': s['ssim'], 'psnr': s['psnr'], 'accuracy': acc, 'reference_ssim': s['reference_ssim'],
+            'skipped_steps': s.get('skipped_steps'), 'note': f"FORA v2, {S['fora_iters']} iterations, victim's own images"}
+
+
+def atk_label_leakage(ctx, defended, _):
+    v = ctx['victim_id']
+    S = ctx['S']
+    trains, victim_test = [], None
+    for k, ds in enumerate(ctx['shards']):
+        if (get_targets(ds) == 0).sum() < 2 * S['leak_batch'] * S['leak_ratio']:
+            trains.append(None)
+            continue
+        tr, te = E.build_binary_split_loaders(ds, target_class=0, positive_ratio=S['leak_ratio'],
+                                              batch_size=S['leak_batch'], seed=0)
+        trains.append(tr)
+        victim_test = te if k == v else victim_test
+    if trains[v] is None:
+        raise RuntimeError(f"client {v} has too few images of class 0 for this attack; try another --seed")
+    system = System(ctx, defended, trains, num_classes=1, lr=S['leak_lr'], binary=True)
+    client, server = system.clients[v], system.servers[v]
+    if defended:
+        ll = sys.modules[E.GradientNormLabelLeakageAttack.__module__]
+        anchor = torch.zeros((), device=ctx['device'], requires_grad=True)
+        ll.first_client_block(client).register_forward_hook(lambda m, i, o: o + 0.0 * anchor)
+    atk = E.GradientNormLabelLeakageAttack(client_model=client, server_model=server, dataset=Config.DATASET,
+                                           target_class=0, learning_rate=S['leak_lr'])
+    if defended:
+        atk.server_model = no_gradient(atk.server_model)
+    r = atk.run(SyncLoader(trains[v], system, v), victim_test, epochs=S['leak_epochs'])
+    return {'value': float(np.nanmax([r['q95_norm_leak_auc_cut'], r['q95_cosine_leak_auc_cut']])),
+            'note': f"binary task as in the attack paper, {S['leak_epochs']} epochs"}
+
+
+def atk_similarity(ctx, defended, _):
+    v = ctx['victim_id']
+    system = System(ctx, defended, [train_loader(d) for d in ctx['shards']])
+    atk = E.SimilarityLabelInferenceAttack(client_model=system.clients[v], server_model=system.servers[v],
+                                           dataset=Config.DATASET, num_classes=Config.NUM_CLASSES,
+                                           distance='cosine', victim='gradient')
+    if defended:
+        atk.server_model = no_gradient(atk.server_model)
+    r = atk.run(SyncLoader(system.loaders[v], system, v), epochs=ctx['S']['sim_epochs'])
+    share = np.bincount(get_targets(ctx['shards'][v])).max() / len(ctx['shards'][v])
+    return {'value': float(r['cluster_accuracy']), 'floor': float(share), 'note': "gradients of the victim client's images"}
+
+
+def honest_mean(res, malicious):
+    return float(np.mean([v for k, v in enumerate(res) if k != malicious]))
+
+
+def atk_poison_client(ctx, defended, _):
+    S, args = ctx['S'], ctx['args']
+    helper = BD.backdoor_helper(ctx)
+    CC.set_seed(args.seed)
+    system = System(ctx, defended, [train_loader(d) for d in ctx['shards']])
+    for r in range(S['bd_epochs']):
+        attack = r + 1 >= args.poison_from_round
+        system.train_round(helper._poison_batch if attack else None, args.malicious)
+        print(f"    [client backdoor] round {r + 1}/{S['bd_epochs']}", flush=True)
+    res = [system.evaluate(k, helper._apply_trigger_eval, S['bd_target'], ctx['februus'] if defended else None)
+           for k in range(system.K)]
+    dropped = sum(args.malicious not in a for a in system.log)
+    note = (f"client {args.malicious} poisons {S['bd_rate']:.0%} from round {args.poison_from_round} of "
+            f"{S['bd_epochs']}")
+    if system.log:
+        note += f" | SafeSplit dropped the malicious client in {dropped}/{len(system.log)} rounds"
+    return {'value': honest_mean([a for _, a in res], args.malicious),
+            'accuracy': honest_mean([a for a, _ in res], args.malicious), 'per_client': res,
+            'malicious': args.malicious, 'accepted_clients': system.log, 'note': note}
+
+
+def atk_poison_server(ctx, defended, _):
+    v = ctx['victim_id']
+    S = ctx['S']
+    CC.set_seed(ctx['args'].seed)
+    system = System(ctx, defended, [train_loader(d) for d in ctx['shards']])
+    atk = BD.ServerBackdoorAttack(client_model=system.clients[v], server_model=system.servers[v],
+                                  base_dataset=ctx['train_ds'], dataset=Config.DATASET,
+                                  num_classes=Config.NUM_CLASSES, mode='server', target_label=S['bd_target'],
+                                  poison_rate=S['bd_rate'], patch_size=S['bd_patch'], trigger_value=S['bd_value'],
+                                  model_tag='multiclient', surrogate_builder=lambda: E.build_client(ctx['in_ch']))
+    atk.pretrain_server_backdoor(ctx['train_loader'])
+    atk.surrogate_client.train()
+    surrogate = E.BackdoorPoisonAttack.__init__.__globals__['_cycle'](atk.aux_loader)
+    for r in range(S['bd_epochs']):
+        for k in range(system.K):
+            system.set_train(k)
+            atk.client_model, atk.plain_server = system.clients[k], system.servers[k]
+            atk.server_model = no_gradient(system.servers[k]) if defended else system.servers[k]
+            atk.client_optimizer, atk.server_optimizer = system.client_opts[k], system.turn_opts[k]
+            for x, y in system.loaders[k]:
+                if system.cuts[k] != system.cuts[v]:
+                    system.step(k, x.to(ctx['device']), y.to(ctx['device']))
+                    continue
+                sx, sy = next(surrogate)
+                sx, sy, _ = atk._poison_batch(sx.to(ctx['device']), sy.to(ctx['device']),
+                                              rate=BD.BPA.SERVER_POISON_FRACTION)
+                atk._server_step(x.to(ctx['device']), y.to(ctx['device']), sx, sy)
+        system.aggregate()
+        print(f"    [server backdoor] round {r + 1}/{S['bd_epochs']}", flush=True)
+    res = [system.evaluate(k, atk._apply_trigger_eval, S['bd_target'], ctx['februus'] if defended else None)
+           for k in range(system.K)]
+    same = [k for k in range(system.K) if system.cuts[k] == system.cuts[v]]
+    return {'value': float(np.mean([res[k][1] for k in same])), 'accuracy': float(np.mean([res[k][0] for k in same])),
+            'per_client': res, 'note': 'malicious server poisons the turns of all clients with this cut; as in the thesis runs '
+                                       'it is given the real server weights, not a share'}
+
+
+def atk_pcat(ctx, defended, _):
+    v = ctx['victim_id']
+    S, raw, args = ctx['S'], ctx['raw'], ctx['args']
+    share = ctx['share']
+    kw = dict(epochs=S['pcat_epochs'], vanilla_iters=S['pcat_vanilla'], seed=args.seed, tag='multiclient')
+    if defended:
+        kw.update(defense_hook=CC.triguard_wrap(E._TrainPath()),
+                  attacker_view_fn=lambda s: SM.NanSafe(SM.share_copy(s, share)))
+    atk = PM.CompPCAT(Config.MODEL_NAME, Config.CUT_LAYER, Config.DATASET, raw, ctx['device'], **kw)
+    pool = np.asarray(atk.private_idx)
+    parts = [pool[p] for p in split_indices(get_targets(raw['train_aug'])[pool], args.clients, args)]
+    atk.private_idx = parts[v]
+    CC.set_seed(args.seed)
+    system = System(ctx, defended, [train_loader(shard_dataset(raw['train_aug'], p)) for p in parts])
+    build, loader = PM.build_split_models, PM.make_loader
+
+    def victim_models(*a, **k):
+        return system.clients[v], system.servers[v]
+
+    def victim_loader(*a, shuffle=False, **k):
+        made = loader(*a, shuffle=shuffle, **k)
+        return SyncLoader(made, system, v) if shuffle else made
+
+    PM.build_split_models, PM.make_loader = victim_models, victim_loader
+    try:
+        atk.run_pcat()
+    finally:
+        PM.build_split_models, PM.make_loader = build, loader
+    last = atk.history[-1]
+    _, vanilla, _ = atk.run_vanilla_pcat()
+    independent = atk.run_independent()
+    return {'value': last['stolen_acc'], 'accuracy': last['victim_acc'], 'vanilla_pcat': vanilla,
+            'independent': independent, 'note': f"pseudo-client trains during the victim's turns | independent "
+                                                f"{independent:.1f}% | vanilla-PCAT {vanilla:.1f}%"}
+
+
+RUN = {'whitebox': atk_whitebox, 'ae_decoder': atk_ae, 'property': atk_property, 'fsha': atk_fsha, 'fora': atk_fora,
+       'label_leakage': atk_label_leakage, 'similarity_label': atk_similarity, 'poison_client': atk_poison_client,
+       'poison_server': atk_poison_server, 'pcat': atk_pcat}
+
+
+# --------------------------------------------------------------------------- clean model
+def new_system(ctx, defended):
+    CC.set_seed(ctx['args'].seed)
+    return System(ctx, defended, [train_loader(d) for d in ctx['shards']])
+
+
+def clean_result(ctx, system, defended, history):
+    accs = [system.evaluate(k)[0] for k in range(system.K)]
+    out = {'accuracy': float(np.mean(accs)), 'per_client_accuracy': accs, 'history': history,
+           'client_cuts': ctx['cuts'], 'images_per_client': [len(p) for p in ctx['parts']]}
+    if defended:
+        out.update(private_top=ctx['private_top'], shared_layers=system.shared, accepted_clients=system.log,
+                   safesplit=ctx['safesplit'], februus=ctx['februus'] is not None)
+        if ctx['februus'] is not None:
+            out['accuracy_without_februus'] = out['accuracy']
+            accs = [system.evaluate(k, februus=ctx['februus'])[0] for k in range(system.K)]
+            out.update(accuracy=float(np.mean(accs)), per_client_accuracy=accs)
+    return out
+
+
+def train_model(ctx, defended, folder, redo=False):
+    """Trains the shared model of this config once. Continues from the last saved round after a stop."""
+    path, res_path = os.path.join(folder, 'model.pt'), os.path.join(folder, 'clean.json')
+    system, rounds = new_system(ctx, defended), ctx['S']['rounds']
+    done, history = 0, []
+    if os.path.exists(path) and not redo:
+        st = torch.load(path, map_location=ctx['device'])
+        system.load(st['system'])
+        done, history = st['round'], st['history']
+        print(f"  loaded {path} (round {done}/{rounds})", flush=True)
+        if done >= rounds and load_json(res_path):
+            return system, load_json(res_path)
+    t0 = time.time()
+    for r in range(done, rounds):
+        system.train_round()
+        last = r + 1 == rounds
+        if (r + 1) % 10 == 0 or last:
+            acc = float(np.mean([system.evaluate(k)[0] for k in range(system.K)]))
+            history.append({'round': r + 1, 'accuracy': acc})
+            print(f"    [{'defended' if defended else 'undefended'} model] round {r + 1}/{rounds}  mean test acc "
+                  f"{acc:.2f}%  ({time.time() - t0:.0f}s)", flush=True)
+        if (r + 1) % 5 == 0 or last:
+            save_torch(path, {'system': system.state(), 'round': r + 1, 'history': history})
+    out = clean_result(ctx, system, defended, history)
+    out['seconds'] = time.time() - t0
+    save_json(res_path, out)
+    return system, out
+
+
+def load_februus(ctx, folder):
+    """Reuses the thesis inpainter if it exists; otherwise trains one inside this config's own folder."""
+    name = 'server_backdoor_client_data'
+    shared = os.path.join(ROOT, ORIG_RESULTS, 'component_test_pcat_mia_backdoor')
+    ready = os.path.join(shared, 'februus_inpainter', f"inpainter_{name}_{Config.DATASET}.pt")
+    old, CC.OUT_ROOT = CC.OUT_ROOT, shared if os.path.exists(ready) else folder
+    try:
+        c = dict(ctx, S=dict(ctx['S'], quick=False)) if os.path.exists(ready) else ctx
+        G, note = BD.februus_inpainter(c, [ctx['train_loader']], [0], name)
+    finally:
+        CC.OUT_ROOT = old
+    print(f"  Februus: {note}", flush=True)
+    return G
+
+
+# --------------------------------------------------------------------------- one config
+def known_valid(attack, dataset, model, cut):
+    """Did the attack work without a defense in the thesis 1-client runs? None if there is no result."""
+    if attack == 'fora':
+        path = os.path.join(ROOT, ORIG_RESULTS, 'fora_v2_official', 'seed0', 'fora_v2_summary_seed0.csv')
+        if not os.path.exists(path):
+            return None
+        d = pd.read_csv(path)
+        r = d[(d.dataset == dataset) & (d.model == model) & (d.cut == cut)]
+        return None if not len(r) else str(r.fora_v2_valid.iloc[0]).strip().lower() == 'true'
+    if attack == 'poison_server':
+        return None  # it can start to work with several clients, so the 1-client result does not rule it out
+    return E.is_valid(attack)
+
+
+def floor_of(attack, result):
+    """Thesis floor, raised to the victim's biggest class share where guessing that class is better (non-IID)."""
+    return max(float(E.baseline(attack)['floor']), float((result or {}).get('floor') or 0))
+
+
+def works(attack, result):
+    return float(result['value']) - floor_of(attack, result) >= float(E.baseline(attack)['min_gap'])
+
+
+def victims_of(args):
+    """Heterogeneous runs attack one client per cut layer; with equal cuts client 0 stands for all."""
+    if args.victims:
+        return args.victims
+    return [args.client_cuts.index(c) for c in sorted(set(args.client_cuts))] if args.client_cuts else [0]
+
+
+def result_file(args, attack, victim=0):
+    """Client-backdoor runs with other poison settings get their own files next to the default ones."""
+    if attack != 'poison_client' and (args.client_cuts or victim):
+        attack += f"_victim{victim}"
+    if attack == 'poison_client':
+        if args.poison_rate != 0.05:
+            attack += f"_rate{100 * args.poison_rate:g}"
+        if args.malicious != 0 or args.poison_from_round != 1:
+            attack += f"_client{args.malicious}_round{args.poison_from_round}"
+    return f"attack_{attack}.json"
+
+
+def attack_step(ctx, mode, attack, folder, get_system, redo):
+    victim = ctx['victim_id']
+    path = os.path.join(folder, result_file(ctx['args'], attack, victim))
+    who = 'all clients' if attack == 'poison_client' else f"client {victim}, cut {Config.CUT_LAYER}"
+    old = load_json(path)
+    if old and 'error' not in old and not redo:
+        print(f"  [done before] {mode} {attack}: {old['value']:.4f}", flush=True)
+        return old
+    print(f"\n{'-' * 78}\n  {attack} | {mode} | {Config.DATASET} {Config.MODEL_NAME} | {who}\n{'-' * 78}",
+          flush=True)
+    t0 = time.time()
+    save = Config.RESULTS_DIR, Config.SAVE_DIR
+    Config.RESULTS_DIR = os.path.splitext(path)[0].replace('attack_', '')
+    Config.SAVE_DIR = os.path.join(Config.RESULTS_DIR, 'checkpoints')
+    os.makedirs(Config.SAVE_DIR, exist_ok=True)
+    try:
+        system = get_system() if attack in SAVED_MODEL_ATTACKS else None
+        CC.set_seed(ctx['args'].seed)
+        r = RUN[attack](ctx, mode == 'defended', system)
+        if not np.isfinite(r['value']):
+            raise ValueError(f"attack returned {r['value']}")
+    except Exception as exc:
+        traceback.print_exc()
+        r = {'error': f"{type(exc).__name__}: {exc}"}
+    finally:
+        Config.RESULTS_DIR, Config.SAVE_DIR = save
+    r['seconds'] = time.time() - t0
+    save_json(path, r)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return r
+
+
+def attack_names(args, folder):
+    """All result names to report: (attack, name, victim). Extra poison settings appear if they have been run."""
+    victims = set(victims_of(args))
+    out = []
+    for attack in ATTACKS:
+        files = [os.path.basename(f)[7:-5] for f in glob.glob(os.path.join(folder, f"attack_{attack}*.json"))]
+        if attack == 'poison_client':
+            out += [(attack, n, None) for n in sorted(set(files) | {attack})]
+            continue
+        done = {int(n.rsplit('_victim', 1)[1]) for n in files if '_victim' in n}
+        out += [(attack, result_file(args, attack, v)[7:-5], v) for v in sorted(victims | done)]
+    return out
+
+
+def client_result(r, k):
+    """One client's part of a client-backdoor result."""
+    if r is None or 'error' in r:
+        return r
+    acc, asr = r['per_client'][k]
+    return dict(r, value=asr, accuracy=acc)
+
+
+def write_rows(args, dataset, model, cut):
+    CC.set_config(dataset, model, cut)
+    cuts = args.client_cuts or [cut] * args.clients
+    und, dfd = (out_dir(args, m, dataset, model, cut) for m in MODES)
+    c0, c1 = (load_json(os.path.join(d, 'clean.json')) or {} for d in (und, dfd))
+    if not c0 and not c1 and not glob.glob(os.path.join(und, 'attack_*.json')):
+        return []
+
+    def base(k):
+        """k is a client, or None for the mean over clients."""
+        c = cuts[k or 0]
+        per0, per1 = c0.get('per_client_accuracy'), c1.get('per_client_accuracy')
+        a0 = c0.get('accuracy') if k is None else per0 and per0[k]
+        a1 = c1.get('accuracy') if k is None else per1 and per1[k]
+        names = server_names(c)
+        top = private_top(args, model, c)
+        return {'defense': NAME, 'dataset': dataset, 'model': model, 'client': 'mean' if k is None else k,
+                'cut_layer': c if k is not None or not args.client_cuts else 'mixed', 'clients': args.clients,
+                'split': experiment(args), 'variant': variant(args), 'seed': args.seed, 'private_top': top,
+                'shared_layers': '; '.join(names[:len(names) - top]) or 'none', 'clean_accuracy_undefended': a0,
+                'clean_accuracy_defended': a1, 'clean_accuracy_change': a1 - a0 if None not in (a0, a1) else None}
+
+    rows = []
+    for k in [None] + (list(range(args.clients)) if args.client_cuts else []):
+        r = base(k)
+        rows.append(dict(r, attack='(no attack)', metric='test accuracy', undefended=r['clean_accuracy_undefended'],
+                         defended=r['clean_accuracy_defended'], verdict='',
+                         reason='mean over clients' if k is None else ''))
+    todo = []
+    for attack, name, victim in attack_names(args, und):
+        r0, r1 = (load_json(os.path.join(d, f"attack_{name}.json")) for d in (und, dfd))
+        if attack != 'poison_client':
+            todo.append((attack, name, victim, r0, r1))
+        elif not args.client_cuts:
+            todo.append((attack, name, None, r0, r1))
+        else:
+            bad = (r0 or {}).get('malicious', args.malicious)
+            todo += [(attack, name, k, client_result(r0, k), client_result(r1, k))
+                     for k in range(args.clients) if k != bad]
+    for attack, name, k, r0, r1 in todo:
+        Config.CUT_LAYER = cuts[k or 0]
+        fam = E.ATTACK_INFO[attack][1]
+        row = dict(base(k), attack=name.split('_victim')[0], metric=E.METRIC_NAME[fam], floor=floor_of(attack, r0))
+        if r0 is None:
+            failed = known_valid(attack, dataset, model, Config.CUT_LAYER) is False
+            rows.append(dict(row, verdict=E.NOT_APPLICABLE if failed else 'PENDING', reason='attack failed undefended '
+                             'in the 1-client thesis runs' if failed else 'not run yet'))
+            continue
+        row.update(undefended=r0.get('value'), attack_run_accuracy_undefended=r0.get('accuracy'),
+                   seconds_undefended=r0.get('seconds'), note=r0.get('note'))
+        if 'error' in r0:
+            row.update(verdict='ERROR', reason=r0['error'])
+        elif not works(attack, r0):
+            row.update(verdict=E.NOT_APPLICABLE, reason=f"attack does not succeed undefended with {args.clients} clients")
+        elif r1 is None:
+            row.update(verdict='PENDING', reason='defended run not done yet')
+        elif 'error' in r1:
+            row.update(verdict='ERROR', reason=r1['error'])
+        else:
+            v, why, L = E.judge(fam, r0['value'], row['floor'], r1['value'])
+            row.update(defended=r1['value'], leakage_score=L, verdict=v, reason=why, note=r1.get('note'),
+                       attack_run_accuracy_defended=r1.get('accuracy'), seconds_defended=r1.get('seconds'))
+        rows.append(row)
+    rows.append(dict(base(None), attack='membership', metric='AUC', verdict=E.NOT_APPLICABLE,
+                     reason='not covered: SELENA is off and no other part targets membership inference; not run'))
+    os.makedirs(dfd, exist_ok=True)
+    path = os.path.join(dfd, 'results.csv')
+    tmp = f"{path}.{os.getpid()}.tmp"
+    pd.DataFrame(rows).to_csv(tmp, index=False)
+    _replace(tmp, path)
+    return rows
+
+
+def run_config(args, raw, dataset, model, cut):
+    ctx = make_ctx(args, raw, dataset, model, cut)
+    folders = {m: out_dir(args, m, dataset, model, cut) for m in MODES}
+    for f in folders.values():
+        os.makedirs(f, exist_ok=True)
+    tee = Tee(os.path.join(folders['defended'], f'run_log_{os.getpid()}.txt'))
+    with contextlib.redirect_stdout(tee):
+        print(f"\n{'#' * 78}\n#  {NAME} | {dataset} | {model} | cut {cut} | {experiment(args)} | {variant(args)} | "
+              f"{time.strftime('%Y-%m-%d %H:%M')}\n#  images per client {[len(p) for p in ctx['parts']]} | private top "
+              f"{ctx['private_top']} | device {ctx['device']}\n{'#' * 78}", flush=True)
+        shared = [server_names(c)[:len(server_names(c)) - p] for c, p in zip(ctx['cuts'], ctx['private_top'])]
+        if not shared[0]:
+            print("  NOTE: with this private top no server layer is shared, so every client trains on its own data only",
+                  flush=True)
+        if args.februus:
+            ctx['februus'] = load_februus(ctx, folders['defended'])
+        if args.undefended_training == 'averaging':
+            res = train_model(ctx, False, folders['undefended'], redo=args.redo)[1]
+            print(f"  undefended (averaging) clean accuracy {res['accuracy']:.2f}%, per client "
+                  f"{[round(a, 2) for a in res['per_client_accuracy']]}\n  saved in {folders['undefended']}", flush=True)
+            tee.close()
+            return
+        systems = {}
+
+        def get(mode):
+            if mode not in systems:
+                systems[mode] = train_model(ctx, mode == 'defended', folders[mode])[0]
+            return systems[mode]
+
+        modes = MODES if args.mode == 'both' else (args.mode,)
+        needs_model = not args.attacks or any(a in SAVED_MODEL_ATTACKS for a in args.attacks)
+        for mode in modes if needs_model else ():
+            clean = train_model(ctx, mode == 'defended', folders[mode], redo=args.redo and args.attacks == ATTACKS)
+            systems[mode] = clean[0]
+            print(f"  {mode} clean accuracy {clean[1]['accuracy']:.2f}%", flush=True)
+            write_rows(args, dataset, model, cut)
+        victims = victims_of(args)
+        for attack in args.attacks:
+            for v in victims[:1] if attack == 'poison_client' else victims:
+                CC.set_config(dataset, model, ctx['cuts'][v])
+                ctx['victim_id'] = v
+                ctx['S'] = settings(args)
+                run_attack(args, ctx, attack, modes, folders, get)
+                write_rows(args, dataset, model, cut)
+        print_rows(write_rows(args, dataset, model, cut))
+    tee.close()
+
+
+def run_attack(args, ctx, attack, modes, folders, get):
+    dataset, model, cut, v = Config.DATASET, Config.MODEL_NAME, Config.CUT_LAYER, ctx['victim_id']
+    if args.baselines == 'known' and known_valid(attack, dataset, model, cut) is False:
+        print(f"  [skip] {attack} at cut {cut}: failed undefended in the 1-client thesis runs", flush=True)
+        return
+    if 'undefended' in modes:
+        r0 = attack_step(ctx, 'undefended', attack, folders['undefended'], lambda: get('undefended'), args.redo)
+    else:
+        r0 = load_json(os.path.join(folders['undefended'], result_file(args, attack, v)))
+        if r0 is None:
+            print(f"  [skip] {attack}: run --mode undefended first", flush=True)
+            return
+    if 'defended' not in modes or 'error' in r0:
+        return
+    ok = works(attack, r0)
+    if attack == 'poison_client' and args.client_cuts:
+        for k, c in enumerate(ctx['cuts']):
+            with config_cut(c):
+                ok = ok or (k != args.malicious and works(attack, client_result(r0, k)))
+    if ok or args.quick:
+        attack_step(ctx, 'defended', attack, folders['defended'], lambda: get('defended'), args.redo)
+    else:
+        print(f"  {attack}: does not succeed undefended with {args.clients} clients, so there is nothing to defend",
+              flush=True)
+
+
+def print_rows(rows):
+    def s(v, f):
+        v = E._f(v)
+        return '-' if v is None else f"{v:{f}}"
+    for r in rows:
+        f = '.2f' if '%' in r['metric'] or 'cc' in r['metric'] else '.3f'
+        print(f"  {r['dataset']:8s}{r['model']:11s}cut {r['cut_layer']}  client {r['client']}  {r['attack']:22s} {r['metric']:14s}"
+              f"{s(r.get('undefended'), f):>8} -> {s(r.get('defended'), f):>8}  L {s(r.get('leakage_score'), '.3f'):>7}  "
+              f"{r['verdict']:8s} {r['reason'] if r['verdict'] in ('ERROR', 'N/A', 'PENDING') else ''}", flush=True)
+
+
+# --------------------------------------------------------------------------- timing and summary
+def timing(args, raw, dataset, model, cut):
+    """Runs every step at two small sizes and extends the straight line to the full size."""
+    ctx = make_ctx(args, raw, dataset, model, cut)
+    full = ctx['S']
+    folder = os.path.join(ROOT, ORIG_RESULTS, OUT_NAME, 'timing', f"{dataset}_{model}_cut{cut}_{os.getpid()}")
+    os.makedirs(folder, exist_ok=True)
+    if args.februus:
+        ctx['februus'] = load_februus(ctx, folder)
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    save = Config.RESULTS_DIR, Config.SAVE_DIR
+    Config.RESULTS_DIR, Config.SAVE_DIR = folder, folder
+    rows = []
+    victims = victims_of(args)
+    steps = [('train', victims[0])] if {'whitebox', 'ae_decoder', 'property'} & set(args.attacks) else []
+    for a in args.attacks:
+        for v in victims[:1] if a == 'poison_client' else victims:
+            with config_cut(ctx['cuts'][v]):
+                if args.baselines == 'all' or known_valid(a, dataset, model, ctx['cuts'][v]) is not False:
+                    steps.append((a, v))
+    start = time.time()
+    try:
+        for mode in MODES if args.mode == 'both' else (args.mode,):
+            defended, system = mode == 'defended', new_system(ctx, mode == 'defended')
+            system.train_round()
+            for name, v in steps:
+                CC.set_config(dataset, model, ctx['cuts'][v])
+                ctx['victim_id'], full = v, settings(args)
+                t, sizes = [], (1,) if name == 'similarity_label' else (1, 2)
+                for n in sizes:
+                    ctx['S'] = settings(args, n)
+                    CC.set_seed(0)
+                    t0 = time.time()
+                    with open(os.devnull, 'w') as quiet, contextlib.redirect_stdout(quiet), \
+                            contextlib.redirect_stderr(quiet):
+                        if name == 'train':
+                            for _ in range(n):
+                                system.train_round()
+                        else:
+                            RUN[name](ctx, defended, system)
+                    t.append(time.time() - t0)
+                N = timing_units(args, full, name)
+                est = t[0] + (max(t[1] - t[0], 0) * (N - 1) if len(t) > 1 else 0)
+                rows.append({'mode': mode, 'step': name, 'client': v, 'cut': ctx['cuts'][v], 'test_seconds': sum(t), 'full_hours': est / 3600})
+                print(f"  {mode:11s}{name:18s} client {v} cut {ctx['cuts'][v]}  tested {sum(t):6.1f}s   full run about {est / 3600:5.2f} h", flush=True)
+    finally:
+        ctx['S'] = full
+        Config.RESULTS_DIR, Config.SAVE_DIR = save
+    df = pd.DataFrame(rows)
+    df.to_csv(os.path.join(folder, 'timing.csv'), index=False)
+    total, fora = df.full_hours.sum(), df[df.step == 'fora'].full_hours.sum()
+    print(f"\n  {dataset} {model} {experiment(args)}: about {total:.1f} h for these attacks ({fora:.1f} h of it FORA v2), if as many "
+          f"terminals run then as now")
+    if torch.cuda.is_available():
+        free, tot = torch.cuda.mem_get_info()
+        print(f"  this terminal used at most {torch.cuda.max_memory_reserved() / 2 ** 30:.1f} GB of GPU memory; all "
+              f"programs together now use {(tot - free) / 2 ** 30:.1f} of {tot / 2 ** 30:.1f} GB")
+    print(f"  check took {(time.time() - start) / 60:.1f} min; saved in {folder}", flush=True)
+
+
+def summary(args):
+    rows = []
+    for dataset in ('CIFAR10', 'MNIST'):
+        for model in ('KAGN', 'PyramidCNN'):
+            for cut in [args.client_cuts[0]] if args.client_cuts else (1, 2, 3, 4):
+                rows += write_rows(args, dataset, model, cut)
+    if not rows:
+        print("  no results yet for these settings")
+        return
+    print_rows(rows)
+    df = pd.DataFrame(rows)
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(out_dir(args, 'defended', 'x', 'x', 1)))),
+                        'all_results.csv')
+    df.to_csv(path, index=False)
+    a = df[df.attack != '(no attack)']
+    won = a.verdict.isin([E.SUCCESS, E.LENIENT]).sum()
+    print(f"\n  defended {won} of {won + (a.verdict == E.FAILED).sum()} attack runs that worked undefended | pending "
+          f"{(a.verdict == 'PENDING').sum()} | errors {(a.verdict == 'ERROR').sum()}\n  saved {path}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--datasets', nargs='+', default=['CIFAR10'], choices=['CIFAR10', 'MNIST'])
+    ap.add_argument('--models', nargs='+', default=['PyramidCNN'], choices=['KAGN', 'PyramidCNN'])
+    ap.add_argument('--cuts', type=int, nargs='+', default=[1], choices=[1, 2, 3, 4])
+    ap.add_argument('--private-top', default='4', help="private server layers: one number, four numbers for cuts 1-4 (4,4,3,2), or "
+                                                       "'table' (as in the SeptaGuard runs)")
+    ap.add_argument('--min-shared', type=int, default=1,
+                    help='always share at least this many server layers; with --private-top 4 the default 1 gives '
+                         '4, 4, 3, 2 private layers at cuts 1-4, and 0 gives "always 4" (nothing shared at cuts 3-4)')
+    ap.add_argument('--safesplit', default='off', choices=['on', 'off'])
+    ap.add_argument('--februus', action='store_true')
+    ap.add_argument('--clients', type=int, default=5)
+    ap.add_argument('--client-cuts', type=int, nargs='+', choices=[1, 2, 3, 4],
+                    help='heterogeneous run: one cut layer per client, for example 1 2 2 3 4 (replaces --cuts)')
+    ap.add_argument('--victims', type=int, nargs='+',
+                    help='clients to attack; default: client 0, or one client per cut layer in a heterogeneous run')
+    ap.add_argument('--encoder', default='auto', choices=['auto', 'own'],
+                    help='auto: heterogeneous clients are sliced from the cut 4 encoder; own: one encoder per cut')
+    ap.add_argument('--server-init', default='random', choices=['random', 'public'],
+                    help='public: server conv blocks up to 4 start from the pretrained cut 4 encoder')
+    ap.add_argument('--split', default='iid', choices=['iid', 'noniid'])
+    ap.add_argument('--alpha', type=float, default=0.5, help='Dirichlet alpha for noniid')
+    ap.add_argument('--rounds', type=int, default=50)
+    ap.add_argument('--fora-iterations', type=int, default=40000)
+    ap.add_argument('--poison-rate', type=float, default=0.05, help='client backdoor: share of poisoned images')
+    ap.add_argument('--malicious', type=int, default=0, help='client that poisons (thesis testbed: 0)')
+    ap.add_argument('--poison-from-round', type=int, default=1, help='thesis testbed: 1')
+    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--mode', default='both', choices=['both', 'undefended', 'defended'])
+    ap.add_argument('--undefended-training', default='sequential', choices=['sequential', 'averaging'],
+                    help='sequential: clients take turns on one server model, as in the thesis. averaging: one server '
+                         'copy per client, averaged every round like the defended system; a check of the training '
+                         'method only, so it gives clean accuracy without a defense and runs no attacks')
+    ap.add_argument('--attacks', nargs='*', default=ATTACKS, choices=ATTACKS,
+                    help='default: all; give the flag without names for clean accuracy only')
+    ap.add_argument('--baselines', default='known', choices=['known', 'all'],
+                    help='known: skip attacks that already failed undefended in the 1-client thesis runs (the server '
+                         'backdoor is always tried)')
+    ap.add_argument('--redo', action='store_true', help='run finished steps again')
+    ap.add_argument('--quick', action='store_true', help='tiny test run, not a result; saved in a _quick folder')
+    ap.add_argument('--quick-images', type=int, default=2000)
+    ap.add_argument('--timing', action='store_true', help='measure speed and GPU memory only')
+    ap.add_argument('--summary', action='store_true', help='print and merge the results saved so far')
+    args = ap.parse_args()
+    tops = args.private_top.split(',')
+    if args.private_top != 'table' and not (len(tops) in (1, 4) and all(t.isdigit() for t in tops)):
+        ap.error("--private-top must be 'table', one number, or four numbers for cuts 1-4 such as 4,4,3,2")
+    if args.client_cuts:
+        if len(args.client_cuts) != args.clients:
+            ap.error('--client-cuts needs one value per client')
+        args.cuts = [args.client_cuts[0]]
+    if args.undefended_training == 'averaging' and (args.timing or args.summary or args.mode == 'defended'):
+        ap.error('--undefended-training averaging only trains the undefended model')
+    if args.victims and not all(0 <= v < args.clients for v in args.victims):
+        ap.error('--victims must be client numbers from 0')
+    if args.clients < 2 or not 0 <= args.malicious < args.clients:
+        ap.error('--clients must be at least 2 and --malicious one of them')
+    if args.summary:
+        summary(args)
+        return
+    if CC.device().type == 'cpu' and not args.quick:
+        print("  WARNING: no GPU found, a full run on the CPU is not realistic", flush=True)
+    for dataset in args.datasets:
+        raw = load_raw_datasets(dataset)
+        for model in args.models:
+            for cut in args.cuts:
+                (timing if args.timing else run_config)(args, raw, dataset, model, cut)
+
+
+if __name__ == '__main__':
+    main()
